@@ -5,10 +5,13 @@ import androidx.annotation.Nullable;
 /** Main-thread sampler. A seek is a discontinuity, not listening time. */
 final class PlaybackRanges {
     record Range(String video, long started, long from, long to, long elapsed,
-                 long play, long span, int revision) {}
+                 long play, long span, int revision, long session, int speedMilli) {}
 
     // Process-local counters. The store namespaces them off the playback thread.
-    private long play, span;
+    private static final long SESSION_GAP = 15 * 60_000L;
+    private long play, span, session;
+    private long lastProgress = -1, lastProgressPlay;
+    private int speedMilli;
     private int revision;
     private String playVideo;
 
@@ -23,10 +26,31 @@ final class PlaybackRanges {
     }
 
     void reset() {
+        lastProgress = -1;
+        endPlay();
+    }
+
+    // Stops end plays, not listening sessions. Privacy/account boundaries call reset instead.
+    void endPlay() {
+        speedMilli = 0;
         playVideo = null;
         skipUntil = lastPosition = 0;
         video = null;
         dirty = false;
+    }
+
+    @Nullable
+    Range speed(float speed) {
+        if (!(speed > 0 && speed <= 32)) return null;
+        int next = Math.round(speed * 1000);
+        if (next == speedMilli) return null;
+        Range previous = flush(true);
+        speedMilli = next;
+        return previous;
+    }
+
+    boolean heardCurrentPlay() {
+        return playVideo != null && lastProgress >= 0 && play == lastProgressPlay;
     }
 
     boolean isDirty() {
@@ -79,7 +103,7 @@ final class PlaybackRanges {
             boolean restart = advance < 0 && (clock < skipUntil && position < 3000
                     || duration > 0 && lastPosition >= duration - Math.min(4000, duration / 3)
                     && position <= Math.min(3000, duration / 3));
-            if (!id.equals(playVideo) || restart || dt >= 15 * 60_000L) {
+            if (!id.equals(playVideo) || restart || dt >= SESSION_GAP) {
                 skipUntil = 0;
                 playVideo = id;
                 play++;
@@ -93,6 +117,13 @@ final class PlaybackRanges {
             lastFlush = 0;
             dirty = false;
         } else {
+            // Only observed progress extends a session. Paused/stationary ticks do not.
+            if (lastProgress < 0 || lastTick - lastProgress >= SESSION_GAP) {
+                if (lastProgress >= 0 && play == lastProgressPlay) play++;
+                session++;
+            }
+            lastProgressPlay = play;
+            lastProgress = clock;
             elapsed += dt;
             dirty = true;
         }
@@ -107,6 +138,6 @@ final class PlaybackRanges {
     }
 
     private Range snapshot() {
-        return new Range(video, started, from, lastPosition, elapsed, play, span, ++revision);
+        return new Range(video, started, from, lastPosition, elapsed, play, span, ++revision, session, speedMilli);
     }
 }

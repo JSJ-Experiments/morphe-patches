@@ -34,8 +34,8 @@ final class TimelineSql {
 
     static final String INSERT = """
             INSERT OR IGNORE INTO spans(span_id,play_id,revision,anchor,offset_min,
-                video,started,from_ms,to_ms,elapsed,account_id)
-            VALUES(?,?,?,NOT EXISTS(SELECT 1 FROM spans WHERE play_id=?),?,?,?,?,?,?,?)
+                video,started,from_ms,to_ms,elapsed,account_id,session_id,speed_milli)
+            VALUES(?,?,?,NOT EXISTS(SELECT 1 FROM spans WHERE play_id=?),?,?,?,?,?,?,?,?,?)
             """;
     static final String REVISE = """
             UPDATE spans SET to_ms=?,elapsed=?,revision=?,synced=0 WHERE span_id=? AND revision<?

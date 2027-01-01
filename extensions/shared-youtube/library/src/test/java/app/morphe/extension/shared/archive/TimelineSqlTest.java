@@ -26,6 +26,8 @@ public class TimelineSqlTest {
             s.execute("INSERT INTO spans VALUES('old',100,0,1000,1000,'legacy',1),('old',200,0,500,500,'legacy',0)");
             s.execute("INSERT INTO spans VALUES('orphan',300,0,1,1,NULL,NULL)");
             for (String sql : TimelineSql.MIGRATE) s.execute(sql);
+            s.execute("ALTER TABLE spans ADD COLUMN session_id TEXT");
+            s.execute("ALTER TABLE spans ADD COLUMN speed_milli INTEGER");
             s.execute(TimelineSql.PENDING_INDEX);
         }
     }
@@ -55,7 +57,7 @@ public class TimelineSqlTest {
     private void save(PlaybackRanges.Range r) throws SQLException {
         execute("INSERT OR IGNORE INTO media(id) VALUES(?)", r.video());
         execute(TimelineSql.INSERT, r.span(), r.play(), r.revision(), r.play(), 60, r.video(),
-                r.started(), r.from(), r.to(), r.elapsed(), "me");
+                r.started(), r.from(), r.to(), r.elapsed(), "me", r.session(), r.speedMilli());
         execute(TimelineSql.REVISE, r.to(), r.elapsed(), r.revision(), r.span(), r.revision());
     }
 
@@ -65,8 +67,8 @@ public class TimelineSqlTest {
     }
 
     @Test public void literalSearchAndBoundedRanges() throws SQLException {
-        for (int i = 1; i <= 20; i++) save(new PlaybackRanges.Range("x_%!", i, 0, 1, 1, 1, i, 1));
-        save(new PlaybackRanges.Range("xtra!", 21, 0, 1, 1, 2, 21, 1));
+        for (int i = 1; i <= 20; i++) save(new PlaybackRanges.Range("x_%!", i, 0, 1, 1, 1, i, 1, 1, 0));
+        save(new PlaybackRanges.Range("xtra!", 21, 0, 1, 1, 2, 21, 1, 1, 0));
         String p = TimelineSql.pattern("_%!");
         assertEquals(List.of("4"), rows(TimelineSql.SEARCH, "me", p, p, p));
         assertEquals(List.of("24", "4"), rows(TimelineSql.RECENT, "me"));
@@ -102,7 +104,7 @@ public class TimelineSqlTest {
 
     @Test public void boundsWindowAndSeparatesProfiles() throws SQLException {
         for (int i = 1; i <= 20; i++) {
-            save(new PlaybackRanges.Range("track", 0, 0, 100, 100, i, i, 1));
+            save(new PlaybackRanges.Range("track", 0, 0, 100, 100, i, i, 1, 1, 0));
         }
         execute("UPDATE spans SET account_id='other' WHERE seq=9");
         assertEquals(List.of("5","6","7","8","10","11","12","13","14","15","16"),

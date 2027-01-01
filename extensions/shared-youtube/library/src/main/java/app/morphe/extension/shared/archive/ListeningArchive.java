@@ -45,6 +45,7 @@ public final class ListeningArchive {
     private static final String ACCOUNT_SIGNED_OUT = "signed_out";
     private static final long SEEK_STATE_JUMP_MS = 2500L;
 
+    private static final PlaybackHealth health = new PlaybackHealth();
     private static final PlaybackRanges ranges = new PlaybackRanges();
     private static final ThreadPoolExecutor io = new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(128));
@@ -154,6 +155,7 @@ public final class ListeningArchive {
     }
 
     private static void reset() {
+        health.reset();
         ranges.reset();
         metadata = null;
         current = title = artist = "";
@@ -322,6 +324,7 @@ public final class ListeningArchive {
         // Event-driven flush: track changed in MediaSession metadata.
         if (BaseVideoInformation.isVideoId(resolvedId) && !current.isEmpty() && !resolvedId.equals(current)) {
             flushLocked(true, false);
+            health.reset();
         }
         metadata = new Metadata(resolvedId,
                 text(data.getString(MediaMetadata.METADATA_KEY_TITLE)),
@@ -333,17 +336,25 @@ public final class ListeningArchive {
      * pause, stop, session end, track skip, or seek.
      */
     public static synchronized void onPlaybackState(@Nullable PlaybackState state) {
+        if (!recording()) return;
         if (state == null) {
             flushLocked(true, true);
-            ranges.reset();
+            health.reset();
+            ranges.endPlay();
             return;
         }
         int s = state.getState();
+        if (health.isNewError(s)) {
+            // Never serialize platform error messages; they may include request details.
+            recordEvent("playback_error", current, "{}");
+        }
+        long stalled = health.transition(s, SystemClock.elapsedRealtime(), ranges.heardCurrentPlay());
+        if (stalled >= 0) recordEvent("rebuffer", current, "{\"duration_ms\":" + stalled + "}");
         switch (s) {
             case PlaybackState.STATE_PAUSED -> flushLocked(true, false);
             case PlaybackState.STATE_STOPPED, PlaybackState.STATE_NONE, PlaybackState.STATE_ERROR -> {
                 flushLocked(true, true);
-                ranges.reset();
+                ranges.endPlay();
                 ArchiveOffloadClient.scheduleAutoOffload();
             }
             case PlaybackState.STATE_SKIPPING_TO_NEXT,
@@ -354,7 +365,10 @@ public final class ListeningArchive {
             }
             case PlaybackState.STATE_FAST_FORWARDING,
                  PlaybackState.STATE_REWINDING -> flushLocked(true, false);
-            case PlaybackState.STATE_BUFFERING, PlaybackState.STATE_PLAYING -> {
+            case PlaybackState.STATE_BUFFERING -> flushLocked(true, false);
+            case PlaybackState.STATE_PLAYING -> {
+                PlaybackRanges.Range previous = ranges.speed(state.getPlaybackSpeed());
+                if (previous != null) persist(previous, cachedAccountId);
                 long statePos = state.getPosition();
                 if (ranges.isDirty() && statePos >= 0
                         && Math.abs(statePos - ranges.lastPosition()) > SEEK_STATE_JUMP_MS) {
@@ -400,6 +414,7 @@ public final class ListeningArchive {
                 length > 0 ? length : video.equals(current) ? duration : 0);
         if (range != null && !video.equals(range.video())) persist(range, cachedAccountId);
         if (!video.equals(current)) {
+            if (!current.isEmpty()) health.reset();
             current = video;
             duration = 0;
             title = artist = "";

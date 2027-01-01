@@ -37,7 +37,7 @@ final class ArchiveStore {
     private static final String META_LAST_SYNC_STATUS = "last_sync_status";
 
     private final String installationId;
-    private final String session = java.util.UUID.randomUUID() + ":";
+    private final String processPrefix = java.util.UUID.randomUUID() + ":";
     private final SQLiteDatabase db;
     private final File dbFile;
     private long lastSampledDayEpoch = -1;
@@ -86,6 +86,8 @@ final class ArchiveStore {
                 db.endTransaction();
             }
         }
+        ensureColumn("spans", "session_id", "TEXT");
+        ensureColumn("spans", "speed_milli", "INTEGER");
         db.execSQL(TimelineSql.PENDING_INDEX);
         ensureColumn("art", "synced", "INTEGER NOT NULL DEFAULT 0");
         ensureColumn("audio_tracks", "account_id", "TEXT NOT NULL DEFAULT ''");
@@ -114,10 +116,11 @@ final class ArchiveStore {
             db.execSQL("UPDATE media SET title=coalesce(nullif(?,''),title)," +
                     "artist=coalesce(nullif(?,''),artist),duration=coalesce(nullif(?,0),duration)," +
                     "last_seen=? WHERE id=?", new Object[]{title, artist, duration, r.started(), r.video()});
-            String play = session + r.play(), span = session + r.span();
+            String play = processPrefix + r.play(), span = processPrefix + r.span();
             int offset = java.util.TimeZone.getDefault().getOffset(r.started()) / 60000;
             db.execSQL(TimelineSql.INSERT, new Object[]{span, play, r.revision(), play, offset,
-                    r.video(), r.started(), r.from(), r.to(), r.elapsed(), safeAccount});
+                    r.video(), r.started(), r.from(), r.to(), r.elapsed(), safeAccount,
+                    processPrefix + r.session(), r.speedMilli() == 0 ? null : r.speedMilli()});
             if (r.revision() > 1) {
                 db.execSQL(TimelineSql.REVISE, new Object[]{r.to(), r.elapsed(), r.revision(), span, r.revision()});
             }
@@ -187,7 +190,7 @@ final class ArchiveStore {
         Set<String> referencedVideos = new LinkedHashSet<>();
 
         try (Cursor c = db.rawQuery(
-                "SELECT video,started,from_ms,to_ms,elapsed,account_id,span_id,revision,play_id,offset_min FROM spans WHERE synced=0 ORDER BY seq LIMIT ?",
+                "SELECT video,started,from_ms,to_ms,elapsed,account_id,span_id,revision,play_id,offset_min,seq,session_id,speed_milli FROM spans WHERE synced=0 ORDER BY seq LIMIT ?",
                 new String[]{Integer.toString(limit)})) {
             while (c.moveToNext()) {
                 String vid = c.getString(0);
@@ -199,6 +202,9 @@ final class ArchiveStore {
                         .put("span_id", c.getString(6))
                         .put("revision", c.getInt(7))
                         .put("play_id", c.getString(8))
+                        .put("seq", c.getLong(10))
+                        .put("session_id", c.getString(11))
+                        .put("speed_milli", c.isNull(12) ? null : c.getInt(12))
                         .put("offset_min", c.isNull(9) ? null : c.getInt(9))
                         .put("video_id", vid)
                         .put("started_ms", started)
@@ -519,7 +525,7 @@ final class ArchiveStore {
         if (stream == null) throw new IOException("Cannot open archive");
         try (ZipOutputStream zip = new ZipOutputStream(new BufferedOutputStream(stream))) {
             zip.putNextEntry(new ZipEntry("history.jsonl"));
-            try (Cursor c = db.rawQuery("SELECT video,started,from_ms,to_ms,elapsed,title,artist,duration,account_id,span_id,play_id,revision,offset_min " +
+            try (Cursor c = db.rawQuery("SELECT video,started,from_ms,to_ms,elapsed,title,artist,duration,account_id,span_id,play_id,revision,offset_min,seq,session_id,speed_milli " +
                     "FROM spans JOIN media ON video=id ORDER BY started", null)) {
                 while (c.moveToNext()) {
                     JSONObject row = new JSONObject().put("app", app).put("video", c.getString(0))
@@ -529,6 +535,8 @@ final class ArchiveStore {
                             .put("title", c.getString(5)).put("artist", c.getString(6))
                             .put("durationMs", c.getLong(7)).put("account", c.getString(8))
                             .put("spanId", c.getString(9)).put("playId", c.getString(10))
+                            .put("seq", c.getLong(13)).put("sessionId", c.getString(14))
+                            .put("speedMilli", c.isNull(15) ? null : c.getInt(15))
                             .put("revision", c.getInt(11)).put("offsetMin", c.isNull(12) ? null : c.getInt(12));
                     zip.write((row + "\n").getBytes(StandardCharsets.UTF_8));
                 }
