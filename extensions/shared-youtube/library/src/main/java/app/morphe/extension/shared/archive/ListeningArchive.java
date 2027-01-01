@@ -13,17 +13,20 @@ import android.os.SystemClock;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import java.lang.ref.WeakReference;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
@@ -53,6 +56,12 @@ public final class ListeningArchive {
     private static final AtomicLong generation = new AtomicLong();
     private static final AtomicBoolean lifecycleRegistered = new AtomicBoolean();
     private static final AtomicInteger startedActivities = new AtomicInteger();
+    private static volatile WeakReference<Activity> lastActivity = new WeakReference<>(null);
+
+    @Nullable
+    static Activity getLastActivity() {
+        return lastActivity.get();
+    }
 
     // Debounces SQLite audio_tracks upserts so streaming segments don't hit SQLite repeatedly.
     private static final Set<String> recordedAudioKeys = Collections.synchronizedSet(
@@ -70,6 +79,33 @@ public final class ListeningArchive {
 
     interface Operation {
         void run(ArchiveStore db) throws Exception;
+    }
+
+    interface Query<T> {
+        T run(ArchiveStore db) throws Exception;
+    }
+
+    static <T> T queryBlocking(Query<T> query) throws Exception {
+        AtomicReference<T> result = new AtomicReference<>();
+        AtomicReference<Exception> error = new AtomicReference<>();
+        CountDownLatch latch = new CountDownLatch(1);
+        io.execute(() -> {
+            try {
+                if (store == null) store = new ArchiveStore(Utils.getContext());
+                result.set(query.run(store));
+            } catch (Exception ex) {
+                error.set(ex);
+            } finally {
+                latch.countDown();
+            }
+        });
+        if (!latch.await(15, TimeUnit.SECONDS)) {
+            throw new java.io.IOException("Archive DB query timed out");
+        }
+        if (error.get() != null) {
+            throw error.get();
+        }
+        return result.get();
     }
 
     static void execute(boolean interactive, Operation operation) {
@@ -184,11 +220,14 @@ public final class ListeningArchive {
 
                 @Override
                 public void onActivityStarted(@NonNull Activity a) {
+                    lastActivity = new WeakReference<>(a);
                     startedActivities.incrementAndGet();
                 }
 
                 @Override
-                public void onActivityResumed(@NonNull Activity a) {}
+                public void onActivityResumed(@NonNull Activity a) {
+                    lastActivity = new WeakReference<>(a);
+                }
 
                 @Override
                 public void onActivityPaused(@NonNull Activity a) {}
@@ -286,8 +325,10 @@ public final class ListeningArchive {
         int s = state.getState();
         switch (s) {
             case PlaybackState.STATE_PAUSED -> flushLocked(true, false);
-            case PlaybackState.STATE_STOPPED, PlaybackState.STATE_NONE, PlaybackState.STATE_ERROR ->
-                    flushLocked(true, true);
+            case PlaybackState.STATE_STOPPED, PlaybackState.STATE_NONE, PlaybackState.STATE_ERROR -> {
+                flushLocked(true, true);
+                ArchiveOffloadClient.scheduleAutoOffload();
+            }
             case PlaybackState.STATE_SKIPPING_TO_NEXT,
                  PlaybackState.STATE_SKIPPING_TO_PREVIOUS,
                  PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM,
@@ -310,6 +351,7 @@ public final class ListeningArchive {
      */
     public static synchronized void onAppBackground() {
         flushLocked(false, true);
+        ArchiveOffloadClient.scheduleAutoOffload();
     }
 
     private static void flushLocked(boolean endSpan, boolean checkpointWal) {

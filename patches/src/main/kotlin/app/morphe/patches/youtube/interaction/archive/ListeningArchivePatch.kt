@@ -38,7 +38,7 @@ private val archiveHooks = patch {
 }
 
 @Suppress("unused")
-val listeningArchivePatch = listeningArchivePatch(PreferenceScreen.PLAYER) {
+val listeningArchivePatch = listeningArchivePatch(PreferenceScreen.ARCHIVE) {
     dependsOn(archiveHooks)
     compatibleWith(COMPATIBILITY_YOUTUBE)
 }

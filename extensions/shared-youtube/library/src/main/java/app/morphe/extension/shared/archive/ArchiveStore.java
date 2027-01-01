@@ -9,6 +9,7 @@ import android.os.StatFs;
 
 import androidx.annotation.Nullable;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedOutputStream;
@@ -33,6 +34,7 @@ final class ArchiveStore {
     static final String SOURCE_OFFLINE_CACHE = "offline_cache";
     private static final String DB_NAME = "listening-v1.db";
     private static final String META_LAST_SYNC_UTC_MS = "last_sync_utc_ms";
+    private static final String META_LAST_SYNC_STATUS = "last_sync_status";
 
     private final SQLiteDatabase db;
     private final File dbFile;
@@ -114,9 +116,157 @@ final class ArchiveStore {
                 new Object[]{ts, kind, videoId, payload, safeAccount});
     }
 
-    void recordSyncSuccess(long utcMs) {
-        db.execSQL("INSERT OR REPLACE INTO sync_meta(key,value) VALUES(?,?)",
-                new Object[]{META_LAST_SYNC_UTC_MS, Long.toString(utcMs)});
+    record SpanKey(String video, long started, long fromMs) {}
+
+    record PendingBatch(
+            List<String> media,
+            List<SpanKey> spans,
+            List<Long> events,
+            JSONArray mediaJson,
+            JSONArray spansJson,
+            JSONArray eventsJson
+    ) {}
+
+    record PendingBlob(String videoId, int itag, String container, String accountId) {}
+
+    record PendingThumbnail(String videoId, byte[] jpeg) {}
+
+    void writeMeta(String key, String value) {
+        db.execSQL("INSERT OR REPLACE INTO sync_meta(key,value) VALUES(?,?)", new Object[]{key, value});
+    }
+
+    String readMetaString(String key) {
+        try (Cursor c = db.rawQuery("SELECT value FROM sync_meta WHERE key=?", new String[]{key})) {
+            return c.moveToFirst() && !c.isNull(0) ? c.getString(0) : "";
+        }
+    }
+
+    void recordSyncStatus(long utcMs, String status) {
+        if (utcMs > 0) {
+            writeMeta(META_LAST_SYNC_UTC_MS, Long.toString(utcMs));
+        }
+        if (status != null) {
+            writeMeta(META_LAST_SYNC_STATUS, status);
+        }
+    }
+
+    String getLastSyncStatus() {
+        String s = readMetaString(META_LAST_SYNC_STATUS);
+        if (!s.isEmpty()) return s;
+        return SyncPolicy.isServerConfigured() ? "Ready to offload" : "Local staging only";
+    }
+
+    PendingBatch readPendingBatch(int limit) throws Exception {
+        List<SpanKey> spanKeys = new ArrayList<>();
+        JSONArray spansJson = new JSONArray();
+        Set<String> referencedVideos = new LinkedHashSet<>();
+
+        try (Cursor c = db.rawQuery(
+                "SELECT video,started,from_ms,to_ms,elapsed,account_id FROM spans WHERE synced=0 ORDER BY started ASC LIMIT ?",
+                new String[]{Integer.toString(limit)})) {
+            while (c.moveToNext()) {
+                String vid = c.getString(0);
+                long started = c.getLong(1);
+                long fromMs = c.getLong(2);
+                spanKeys.add(new SpanKey(vid, started, fromMs));
+                referencedVideos.add(vid);
+                spansJson.put(new JSONObject()
+                        .put("video_id", vid)
+                        .put("started_ms", started)
+                        .put("from_ms", fromMs)
+                        .put("to_ms", c.getLong(3))
+                        .put("elapsed_ms", c.getLong(4))
+                        .put("account_id", c.getString(5)));
+            }
+        }
+
+        List<Long> eventIds = new ArrayList<>();
+        JSONArray eventsJson = new JSONArray();
+        try (Cursor c = db.rawQuery(
+                "SELECT id,ts,kind,video,payload,account_id FROM events WHERE synced=0 ORDER BY id ASC LIMIT ?",
+                new String[]{Integer.toString(limit)})) {
+            while (c.moveToNext()) {
+                long id = c.getLong(0);
+                String vid = c.getString(3);
+                eventIds.add(id);
+                if (vid != null && !vid.isEmpty()) referencedVideos.add(vid);
+                eventsJson.put(new JSONObject()
+                        .put("id", id)
+                        .put("ts_ms", c.getLong(1))
+                        .put("kind", c.getString(2))
+                        .put("video_id", vid)
+                        .put("payload", c.getString(4))
+                        .put("account_id", c.getString(5)));
+            }
+        }
+
+        List<String> mediaIds = new ArrayList<>();
+        JSONArray mediaJson = new JSONArray();
+        for (String vid : referencedVideos) {
+            try (Cursor c = db.rawQuery(
+                    "SELECT id,title,artist,duration,last_seen FROM media WHERE id=?", new String[]{vid})) {
+                if (c.moveToFirst()) {
+                    mediaIds.add(vid);
+                    mediaJson.put(new JSONObject()
+                            .put("video_id", c.getString(0))
+                            .put("title", c.isNull(1) ? "" : c.getString(1))
+                            .put("artist", c.isNull(2) ? "" : c.getString(2))
+                            .put("duration_ms", c.getLong(3))
+                            .put("last_seen_ms", c.getLong(4)));
+                }
+            }
+        }
+        return new PendingBatch(mediaIds, spanKeys, eventIds, mediaJson, spansJson, eventsJson);
+    }
+
+    void markBatchSynced(PendingBatch batch) {
+        db.beginTransaction();
+        try {
+            for (SpanKey k : batch.spans()) {
+                db.execSQL("UPDATE spans SET synced=1 WHERE video=? AND started=? AND from_ms=?",
+                        new Object[]{k.video(), k.started(), k.fromMs()});
+            }
+            for (Long id : batch.events()) {
+                db.execSQL("UPDATE events SET synced=1 WHERE id=?", new Object[]{id});
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    List<PendingBlob> readUnsyncedOfflineAudioRefs(int limit) {
+        List<PendingBlob> result = new ArrayList<>();
+        try (Cursor c = db.rawQuery(
+                "SELECT video,itag,container,account_id FROM audio_tracks WHERE source=? AND synced=0 ORDER BY updated_ms DESC LIMIT ?",
+                new String[]{SOURCE_OFFLINE_CACHE, Integer.toString(limit)})) {
+            while (c.moveToNext()) {
+                result.add(new PendingBlob(c.getString(0), c.getInt(1), c.getString(2), c.getString(3)));
+            }
+        }
+        return result;
+    }
+
+    List<PendingThumbnail> readUnsyncedThumbnails(int limit) {
+        List<PendingThumbnail> result = new ArrayList<>();
+        try (Cursor c = db.rawQuery(
+                "SELECT id,jpeg FROM art WHERE synced=0 LIMIT ?", new String[]{Integer.toString(limit)})) {
+            while (c.moveToNext()) {
+                byte[] jpeg = c.getBlob(1);
+                if (jpeg != null && jpeg.length > 0) {
+                    result.add(new PendingThumbnail(c.getString(0), jpeg));
+                }
+            }
+        }
+        return result;
+    }
+
+    void markAudioSynced(String videoId) {
+        db.execSQL("UPDATE audio_tracks SET synced=1 WHERE video=?", new Object[]{videoId});
+    }
+
+    void markThumbnailSynced(String videoId) {
+        db.execSQL("UPDATE art SET synced=1 WHERE id=?", new Object[]{videoId});
     }
 
     void checkpointWal() {
@@ -242,7 +392,7 @@ final class ArchiveStore {
         }
     }
 
-    private long readMetaLong(String key) {
+    long readMetaLong(String key) {
         try (Cursor c = db.rawQuery("SELECT value FROM sync_meta WHERE key=?", new String[]{key})) {
             if (c.moveToFirst() && !c.isNull(0)) {
                 return Long.parseLong(c.getString(0));

@@ -1,10 +1,11 @@
 package app.morphe.extension.shared.archive;
 
+import android.annotation.SuppressLint;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.BitmapFactory;
-import android.graphics.Typeface;
 import android.graphics.drawable.BitmapDrawable;
 import android.net.Uri;
 import android.preference.Preference;
@@ -12,14 +13,21 @@ import android.text.format.DateUtils;
 import android.util.AttributeSet;
 import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.ArrayAdapter;
 import android.widget.EditText;
-import android.widget.ScrollView;
 import android.widget.TextView;
+
+import org.json.JSONObject;
 
 import java.text.DateFormat;
 import java.util.Date;
 
+import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.patches.AppCheckPatch;
 import app.morphe.extension.shared.settings.preference.AbstractPreferenceFragment;
@@ -36,16 +44,9 @@ public final class ArchivePreference extends Preference {
     @Override
     protected void onClick() {
         switch (getKey()) {
-            case "morphe_archive_dashboard" -> showDashboard();
-            case "morphe_archive_export" -> {
-                AbstractPreferenceFragment fragment = AbstractPreferenceFragment.instance.get();
-                if (fragment != null && fragment.isAdded()) {
-                    fragment.pickFolderActivity(tree -> ListeningArchive.execute(true, db -> {
-                        db.export(Utils.getContext(), tree);
-                        ListeningArchive.notifyUser(true);
-                    }));
-                }
-            }
+            case "morphe_archive_dashboard" -> showHtmlDashboard();
+            case "morphe_archive_sync_now" -> triggerManualSync(null);
+            case "morphe_archive_export" -> triggerExportZip();
             case "morphe_archive_clear" -> new AlertDialog.Builder(getContext())
                     .setTitle(getTitle()).setMessage(getSummary())
                     .setPositiveButton(android.R.string.ok, (d, i) -> ListeningArchive.clear())
@@ -54,37 +55,144 @@ public final class ArchivePreference extends Preference {
         }
     }
 
-    private void showDashboard() {
+    private void triggerExportZip() {
+        AbstractPreferenceFragment fragment = AbstractPreferenceFragment.instance.get();
+        if (fragment != null && fragment.isAdded()) {
+            fragment.pickFolderActivity(tree -> ListeningArchive.execute(true, db -> {
+                db.export(Utils.getContext(), tree);
+                ListeningArchive.notifyUser(true);
+            }));
+        }
+    }
+
+    private void triggerManualSync(ArchiveOffloadClient.Callback callback) {
+        if (!SyncPolicy.isServerConfigured()) {
+            String msg = str("morphe_archive_sync_not_configured");
+            Utils.runOnMainThread(() -> Utils.showToastShort(msg));
+            if (callback != null) callback.onComplete(false, msg);
+            return;
+        }
+        Utils.runOnMainThread(() -> Utils.showToastShort(str("morphe_archive_sync_started")));
+        ArchiveOffloadClient.triggerManualOffload((ok, msg) -> {
+            Utils.runOnMainThread(() -> Utils.showToastShort(msg));
+            if (callback != null) callback.onComplete(ok, msg);
+        });
+    }
+
+    @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
+    private void showHtmlDashboard() {
+        Context uiCtx = getContext();
+        try {
+            Dialog dialog = new Dialog(uiCtx, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen);
+            WebView webView = new WebView(uiCtx);
+            WebSettings ws = webView.getSettings();
+            ws.setJavaScriptEnabled(true);
+            ws.setAllowFileAccess(false);
+            ws.setAllowContentAccess(false);
+            ws.setDomStorageEnabled(false);
+            ws.setBlockNetworkLoads(true);
+
+            final boolean[] pageLoaded = {false};
+            final String[] pendingJson = {null};
+
+            Runnable pushMetrics = () -> ListeningArchive.execute(false, db -> {
+                Context appCtx = Utils.getContext();
+                AudioSegmentStore audioStore = StreamAudioCapture.getStore();
+                db.recordDailySampleIfNeeded(appCtx, audioStore);
+                StorageMetrics.Snapshot snap = db.collectStorageSnapshot(appCtx, audioStore);
+                JSONObject json = StorageMetrics.toDashboardJson(
+                        snap,
+                        Utils.getApplicationName(),
+                        ListeningArchive.currentAccountId(),
+                        SyncPolicy.isServerConfigured(),
+                        db.getLastSyncStatus()
+                );
+                String payload = json.toString();
+                Utils.runOnMainThread(() -> {
+                    if (!dialog.isShowing()) return;
+                    pendingJson[0] = payload;
+                    if (pageLoaded[0]) {
+                        webView.evaluateJavascript(
+                                "window.renderDashboard(" + JSONObject.quote(payload) + ");", null);
+                    }
+                });
+            });
+
+            webView.addJavascriptInterface(new Object() {
+                @JavascriptInterface
+                public void close() {
+                    Utils.runOnMainThread(dialog::dismiss);
+                }
+
+                @JavascriptInterface
+                public void refresh() {
+                    pushMetrics.run();
+                }
+
+                @JavascriptInterface
+                public void offloadNow() {
+                    triggerManualSync((ok, msg) -> Utils.runOnMainThread(() -> {
+                        if (!dialog.isShowing()) return;
+                        webView.evaluateJavascript(
+                                "window.setStatusBanner(" + JSONObject.quote(msg) + "," + (!ok) + ");", null);
+                        pushMetrics.run();
+                    }));
+                }
+
+                @JavascriptInterface
+                public void exportZip() {
+                    Utils.runOnMainThread(() -> {
+                        dialog.dismiss();
+                        triggerExportZip();
+                    });
+                }
+            }, "ArchiveBridge");
+
+            webView.setWebViewClient(new WebViewClient() {
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                    return true; // Fully offline local page; block all navigation.
+                }
+
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    pageLoaded[0] = true;
+                    if (pendingJson[0] != null) {
+                        view.evaluateJavascript(
+                                "window.renderDashboard(" + JSONObject.quote(pendingJson[0]) + ");", null);
+                    }
+                }
+            });
+
+            dialog.setContentView(webView, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            dialog.setOnDismissListener(d -> {
+                webView.removeJavascriptInterface("ArchiveBridge");
+                webView.destroy();
+            });
+            dialog.show();
+            webView.loadDataWithBaseURL("https://morphe-archive.local/",
+                    StorageDashboardHtml.HTML, "text/html", "UTF-8", null);
+            pushMetrics.run();
+        } catch (RuntimeException ex) {
+            Logger.printDebug(() -> "WebView dashboard unavailable, falling back to text dialog: " + ex.getMessage());
+            showTextDashboardFallback();
+        }
+    }
+
+    private void showTextDashboardFallback() {
         ListeningArchive.execute(true, db -> {
             Context appCtx = Utils.getContext();
             AudioSegmentStore audioStore = StreamAudioCapture.getStore();
             db.recordDailySampleIfNeeded(appCtx, audioStore);
-            StorageMetrics.Snapshot snapshot = db.collectStorageSnapshot(appCtx, audioStore);
-            String report = StorageMetrics.formatDashboard(snapshot);
+            String report = StorageMetrics.formatDashboard(db.collectStorageSnapshot(appCtx, audioStore));
             Utils.runOnMainThread(() -> {
                 if (getPreferenceManager() == null) return;
-                try {
-                    Context uiCtx = getContext();
-                    int pad = (int) (16 * uiCtx.getResources().getDisplayMetrics().density);
-                    TextView text = new TextView(uiCtx);
-                    text.setTypeface(Typeface.MONOSPACE);
-                    text.setTextSize(12.5f);
-                    text.setText(report);
-                    text.setTextIsSelectable(true);
-                    text.setPadding(pad, pad, pad, pad);
-
-                    ScrollView scroll = new ScrollView(uiCtx);
-                    scroll.addView(text);
-
-                    new AlertDialog.Builder(uiCtx)
-                            .setTitle(getTitle())
-                            .setView(scroll)
-                            .setPositiveButton(android.R.string.ok, null)
-                            .setNeutralButton(str("morphe_archive_refresh"), (d, i) -> showDashboard())
-                            .show();
-                } catch (RuntimeException ex) {
-                    ListeningArchive.notifyUser(false);
-                }
+                new AlertDialog.Builder(getContext())
+                        .setTitle(getTitle())
+                        .setMessage(report)
+                        .setPositiveButton(android.R.string.ok, null)
+                        .show();
             });
         });
     }

@@ -1,5 +1,9 @@
 package app.morphe.extension.shared.archive;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.text.DateFormat;
 import java.util.Date;
 import java.util.List;
@@ -167,6 +171,60 @@ final class StorageMetrics {
         }
         sb.append(']');
         return sb.toString();
+    }
+
+    static JSONObject toDashboardJson(Snapshot s, String appName, String currentAccount,
+                                      boolean serverConfigured, String offloadStatus) throws JSONException {
+        GrowthEstimate growth = computeGrowth(s);
+        long remainingAudioQuota = Math.max(0L, s.audioQuotaBytes() - s.audioStagingBytes());
+        String quotaRemain = formatRemainingTime(remainingAudioQuota, growth.dailyAudioBytes(), true);
+        String deviceRemain = formatRemainingTime(s.deviceAvailableBytes(), growth.dailyTotalBytes(), false);
+
+        JSONArray samplesArr = new JSONArray();
+        if (s.samples() != null) {
+            for (DailySample sample : s.samples()) {
+                samplesArr.put(new JSONObject()
+                        .put("dayEpoch", sample.dayEpoch())
+                        .put("totalBytes", sample.totalBytes())
+                        .put("audioBytes", sample.audioBytes())
+                        .put("recordedMs", sample.recordedMs()));
+            }
+        }
+
+        return new JSONObject()
+                .put("appName", appName == null ? "" : appName)
+                .put("totalBytes", s.totalBytes())
+                .put("dbFileBytes", s.dbFileBytes())
+                .put("metadataDbBytes", s.metadataDbBytes())
+                .put("thumbnailBytes", s.thumbnailBytes())
+                .put("thumbnailCount", s.thumbnailCount())
+                .put("audioStagingBytes", s.audioStagingBytes())
+                .put("audioTrackCount", s.audioTrackCount())
+                .put("offlineRefCount", s.offlineRefCount())
+                .put("mediaCount", s.mediaCount())
+                .put("spanCount", s.spanCount())
+                .put("eventCount", s.eventCount())
+                .put("accountCount", s.accountCount())
+                .put("currentAccount", currentAccount == null ? "" : currentAccount)
+                .put("syncedBytes", s.syncedBytes())
+                .put("unsyncedBytes", s.unsyncedBytes())
+                .put("syncedTrackCount", s.syncedTrackCount())
+                .put("unsyncedTrackCount", s.unsyncedTrackCount())
+                .put("syncedSpanCount", s.syncedSpanCount())
+                .put("unsyncedSpanCount", s.unsyncedSpanCount())
+                .put("audioQuotaBytes", s.audioQuotaBytes())
+                .put("deviceAvailableBytes", s.deviceAvailableBytes())
+                .put("dailyTotalBytes", Math.round(growth.dailyTotalBytes()))
+                .put("monthlyTotalBytes", Math.round(growth.monthlyTotalBytes()))
+                .put("dailyAudioBytes", Math.round(growth.dailyAudioBytes()))
+                .put("monthlyAudioBytes", Math.round(growth.monthlyAudioBytes()))
+                .put("quotaRemainingText", quotaRemain)
+                .put("deviceRemainingText", deviceRemain)
+                .put("lastSyncUtcMs", s.lastSyncUtcMs())
+                .put("lastSyncText", formatLastSync(s.lastSyncUtcMs(), s.nowMs()))
+                .put("serverConfigured", serverConfigured)
+                .put("offloadStatus", offloadStatus == null ? "" : offloadStatus)
+                .put("samples", samplesArr);
     }
 
     static String formatDashboard(Snapshot s) {
