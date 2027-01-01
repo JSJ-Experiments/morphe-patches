@@ -36,7 +36,14 @@ final class ArchiveOffloadClient {
     private static final int MAX_BLOBS_PER_CYCLE = 20;
 
     private static final AtomicBoolean running = new AtomicBoolean();
+    private static final AtomicBoolean bootstrapped = new AtomicBoolean();
     private static volatile long lastAutoAttemptElapsedMs;
+
+    private static final class UnauthorizedException extends IOException {
+        UnauthorizedException(String message) {
+            super(message);
+        }
+    }
 
     interface Callback {
         void onComplete(boolean success, String message);
@@ -103,12 +110,125 @@ final class ArchiveOffloadClient {
         }
     }
 
+    /**
+     * Runs once per app launch: auto-enrolls with the preconfigured server (preserving the exact
+     * same stable device_id across app data clears) and auto-restores synced Morphe settings on
+     * fresh install / cleared data.
+     */
+    static void bootstrapOnLaunch() {
+        if (!SyncPolicy.isServerConfigured() || !bootstrapped.compareAndSet(false, true)) {
+            return;
+        }
+        Utils.runOnBackgroundThread(() -> {
+            if (!SyncPolicy.canOffloadNow(true)) {
+                bootstrapped.set(false); // Retry once network is available.
+                return;
+            }
+            if (!running.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                String baseUrl = SyncPolicy.getServerUrl();
+                String deviceName = SyncPolicy.getDeviceName();
+                String appId = AppCheckPatch.IS_YOUTUBE_MUSIC ? "youtube_music" : "youtube";
+                String appVersion = Utils.getAppVersionName();
+
+                String token = ensureEnrolled(baseUrl, appId, deviceName, appVersion);
+                if (token.isEmpty()) return;
+
+                if (SharedYouTubeSettings.ARCHIVE_SYNC_SETTINGS.get()) {
+                    String note = ListeningArchive.queryBlocking(
+                            db -> SettingsSync.syncNow(db, baseUrl, token, appId, deviceName, appVersion));
+                    ListeningArchive.queryBlocking(db -> {
+                        db.recordSyncStatus(0L, "Auto-connected (" + SyncPolicy.getStableDeviceId() + ") · " + note);
+                        return Boolean.TRUE;
+                    });
+                }
+            } catch (Exception ex) {
+                Logger.printDebug(() -> "Archive bootstrap skipped: " + ex.getMessage());
+            } finally {
+                running.set(false);
+            }
+        });
+    }
+
+    private static String ensureEnrolled(String baseUrl, String appId, String deviceName, String appVersion)
+            throws Exception {
+        String existing = SyncPolicy.getServerToken();
+        if (!existing.isEmpty()) {
+            return existing;
+        }
+        String enrollSecret = SyncPolicy.getEnrollSecret();
+        if (enrollSecret.isEmpty()) {
+            return "";
+        }
+        String stableId = SyncPolicy.getStableDeviceId();
+        JSONObject req = new JSONObject()
+                .put("device_id", stableId)
+                .put("device_name", deviceName)
+                .put("app_id", appId)
+                .put("app_version", appVersion);
+
+        byte[] bytes = req.toString().getBytes(StandardCharsets.UTF_8);
+        HttpURLConnection conn = (HttpURLConnection) new URL(baseUrl + "/v1/devices/enroll").openConnection();
+        try {
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setRequestProperty("X-Archive-Enroll-Key", enrollSecret);
+            conn.setRequestProperty("X-App-Id", appId);
+            conn.setRequestProperty("X-Device-Name", deviceName);
+            conn.setRequestProperty("X-App-Version", appVersion);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setFixedLengthStreamingMode(bytes.length);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(bytes);
+            }
+            int code = conn.getResponseCode();
+            InputStream stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String respText = stream == null ? "{}" : new String(stream.readAllBytes(), StandardCharsets.UTF_8);
+            if (code != 200) {
+                throw new IOException("Auto-enroll failed: HTTP " + code);
+            }
+            JSONObject resp = new JSONObject(respText);
+            String token = resp.optString("token", "");
+            if (token.isEmpty()) {
+                throw new IOException("Auto-enroll returned empty token");
+            }
+            SharedYouTubeSettings.ARCHIVE_SERVER_TOKEN.save(token);
+            ListeningArchive.queryBlocking(db -> {
+                db.writeMeta("enrolled_device_id", stableId);
+                return Boolean.TRUE;
+            });
+            return token;
+        } finally {
+            conn.disconnect();
+        }
+    }
+
     private static String executeOffloadCycle() throws Exception {
+        try {
+            return executeOffloadCycleOnce();
+        } catch (UnauthorizedException ex) {
+            // If token was rotated/revoked while auto-enroll secret is present, re-enroll once transparently.
+            if (SyncPolicy.hasEnrollSecret()) {
+                SharedYouTubeSettings.ARCHIVE_SERVER_TOKEN.save("");
+                return executeOffloadCycleOnce();
+            }
+            throw ex;
+        }
+    }
+
+    private static String executeOffloadCycleOnce() throws Exception {
         String baseUrl = SyncPolicy.getServerUrl();
-        String token = SyncPolicy.getServerToken();
         String deviceName = SyncPolicy.getDeviceName();
         String appId = AppCheckPatch.IS_YOUTUBE_MUSIC ? "youtube_music" : "youtube";
         String appVersion = Utils.getAppVersionName();
+        String token = ensureEnrolled(baseUrl, appId, deviceName, appVersion);
+        if (token.isEmpty()) {
+            throw new IOException("Device token not configured");
+        }
 
         // Step 1: Read pending batch from SQLite on archive IO thread.
         ArchiveStore.PendingBatch batch = ListeningArchive.queryBlocking(db -> db.readPendingBatch(200));
@@ -391,6 +511,9 @@ final class ArchiveOffloadClient {
             int code = conn.getResponseCode();
             InputStream stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
             String respText = stream == null ? "{}" : new String(stream.readAllBytes(), StandardCharsets.UTF_8);
+            if (code == 401) {
+                throw new UnauthorizedException("HTTP 401: " + respText);
+            }
             if (code != 200) {
                 throw new IOException("HTTP " + code + ": " + respText);
             }

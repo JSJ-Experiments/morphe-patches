@@ -293,6 +293,7 @@ public final class ListeningArchive {
             }
         }
         ensureLifecycleRegistered();
+        ArchiveOffloadClient.bootstrapOnLaunch();
         return true;
     }
 

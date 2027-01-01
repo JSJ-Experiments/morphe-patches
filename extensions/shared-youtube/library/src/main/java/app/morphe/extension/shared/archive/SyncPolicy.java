@@ -1,5 +1,6 @@
 package app.morphe.extension.shared.archive;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
@@ -8,6 +9,7 @@ import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.PowerManager;
+import android.provider.Settings;
 
 import androidx.annotation.Nullable;
 
@@ -25,17 +27,60 @@ final class SyncPolicy {
     }
 
     static boolean isServerConfigured() {
-        return isValidServerUrl(getServerUrl()) && !getServerToken().isEmpty();
+        return isValidServerUrl(getServerUrl()) && (!getServerToken().isEmpty() || hasEnrollSecret());
+    }
+
+    static boolean hasEnrollSecret() {
+        String s = ArchiveDefaults.getDefaultEnrollSecret();
+        return s != null && !s.trim().isEmpty();
+    }
+
+    static String getEnrollSecret() {
+        String s = ArchiveDefaults.getDefaultEnrollSecret();
+        return s == null ? "" : s.trim();
     }
 
     static String getServerUrl() {
         String raw = SharedYouTubeSettings.ARCHIVE_SERVER_URL.get();
+        if (raw == null || raw.trim().isEmpty()) {
+            raw = ArchiveDefaults.getDefaultServerUrl();
+        }
         if (raw == null) return "";
         String trimmed = raw.trim();
         while (trimmed.endsWith("/")) {
             trimmed = trimmed.substring(0, trimmed.length() - 1);
         }
         return trimmed;
+    }
+
+    /**
+     * Derives a stable device identifier from Android's signing-key-scoped {@code ANDROID_ID}.
+     * Survives clearing app data and reinstalls whenever the APK keeps the same signing key,
+     * and stays consistent across YouTube and YouTube Music on the same device.
+     */
+    @SuppressLint("HardwareIds")
+    static String getStableDeviceId() {
+        String raw = null;
+        try {
+            Context ctx = Utils.getContext();
+            if (ctx != null) {
+                raw = Settings.Secure.getString(ctx.getContentResolver(), Settings.Secure.ANDROID_ID);
+            }
+        } catch (RuntimeException ignored) {
+        }
+        if (raw == null || raw.trim().isEmpty()) {
+            raw = Build.BRAND + ":" + Build.MODEL + ":" + Build.FINGERPRINT;
+        }
+        return formatStableDeviceId(raw);
+    }
+
+    static String formatStableDeviceId(String rawSeed) {
+        try {
+            String hex = SettingsSync.sha256Hex("morphe-archive:" + rawSeed);
+            return "and_" + hex.substring(0, 16);
+        } catch (Exception ex) {
+            return "and_" + Integer.toHexString(rawSeed.hashCode());
+        }
     }
 
     static String getServerToken() {

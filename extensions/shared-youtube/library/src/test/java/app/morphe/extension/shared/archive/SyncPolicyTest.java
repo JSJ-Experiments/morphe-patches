@@ -71,5 +71,13 @@ public class SyncPolicyTest {
         assertEquals("me@example.com", json.getString("currentAccount"));
         assertFalse(json.getBoolean("serverConfigured"));
         assertTrue(StorageDashboardHtml.HTML.contains("window.renderDashboard"));
+
+        String id1 = SyncPolicy.formatStableDeviceId("9774d56d682e549c");
+        String id2 = SyncPolicy.formatStableDeviceId("9774d56d682e549c");
+        String idOther = SyncPolicy.formatStableDeviceId("deadbeef12345678");
+        assertEquals(id1, id2);
+        assertNotEquals(id1, idOther);
+        assertTrue(id1.startsWith("and_"));
+        assertEquals(20, id1.length());
     }
 }

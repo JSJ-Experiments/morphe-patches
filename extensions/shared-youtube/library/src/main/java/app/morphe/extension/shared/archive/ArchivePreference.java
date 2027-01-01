@@ -173,6 +173,7 @@ public final class ArchivePreference extends Preference {
             dialog.show();
             webView.loadDataWithBaseURL("https://morphe-archive.local/",
                     StorageDashboardHtml.HTML, "text/html", "UTF-8", null);
+            ArchiveOffloadClient.bootstrapOnLaunch();
             pushMetrics.run();
         } catch (RuntimeException ex) {
             Logger.printDebug(() -> "WebView dashboard unavailable, falling back to text dialog: " + ex.getMessage());

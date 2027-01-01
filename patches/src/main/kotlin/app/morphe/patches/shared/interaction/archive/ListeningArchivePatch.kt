@@ -1,7 +1,10 @@
 package app.morphe.patches.shared.interaction.archive
 
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.patch.PatchDefinition
+import app.morphe.patcher.patch.mutableClassDefBy
 import app.morphe.patcher.patch.patch
+import app.morphe.patcher.patch.stringOption
 import app.morphe.patches.shared.misc.settings.preference.BasePreferenceScreen
 import app.morphe.patches.shared.misc.settings.preference.InputType
 import app.morphe.patches.shared.misc.settings.preference.NonInteractivePreference
@@ -10,12 +13,54 @@ import app.morphe.patches.shared.misc.settings.preference.PreferenceScreenPrefer
 import app.morphe.patches.shared.misc.settings.preference.SwitchPreference
 import app.morphe.patches.shared.misc.settings.preference.TextPreference
 
+private const val ARCHIVE_DEFAULTS_CLASS = "Lapp/morphe/extension/shared/archive/ArchiveDefaults;"
+
+private fun escapeSmaliString(value: String): String =
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "")
+
 internal fun listeningArchivePatch(screen: BasePreferenceScreen.Screen, block: PatchDefinition.() -> Unit) = patch(
     name = "Listening archive",
     description = "Adds local playback history, passive audio stream reuse, storage dashboard, and server offload."
 ) {
+    val serverUrl by stringOption(
+        key = "serverUrl",
+        default = "",
+        title = "Default archive server URL",
+        description = "Optional preconfigured offload server base URL (e.g. https://host/morphe-archive)."
+    )
+    val enrollSecret by stringOption(
+        key = "enrollSecret",
+        default = "",
+        title = "Default enrollment secret",
+        description = "Optional preconfigured device auto-enrollment key for private builds."
+    )
+
     block()
     execute {
+        val trimmedUrl = serverUrl?.trim().orEmpty()
+        val trimmedSecret = enrollSecret?.trim().orEmpty()
+        if (trimmedUrl.isNotEmpty() || trimmedSecret.isNotEmpty()) {
+            val defaultsClass = mutableClassDefBy(ARCHIVE_DEFAULTS_CLASS)
+            if (trimmedUrl.isNotEmpty()) {
+                defaultsClass.methods.first { it.name == "getDefaultServerUrl" }.addInstructions(
+                    0,
+                    """
+                        const-string v0, "${escapeSmaliString(trimmedUrl)}"
+                        return-object v0
+                    """
+                )
+            }
+            if (trimmedSecret.isNotEmpty()) {
+                defaultsClass.methods.first { it.name == "getDefaultEnrollSecret" }.addInstructions(
+                    0,
+                    """
+                        const-string v0, "${escapeSmaliString(trimmedSecret)}"
+                        return-object v0
+                    """
+                )
+            }
+        }
+
         fun action(name: String) = NonInteractivePreference(
             key = "morphe_archive_$name",
             tag = "app.morphe.extension.shared.archive.ArchivePreference",
