@@ -156,7 +156,7 @@ public class UmpAudioTapTest {
     }
 
     @Test
-    public void flushesCompletedSegmentOnHeaderReuseAndReset() throws IOException {
+    public void flushesCompletedSegmentBeforeHeaderReuseOrReset() throws IOException {
         ByteArrayOutputStream stream = new ByteArrayOutputStream();
         byte[] s1 = "SEG_ONE_EXACT".getBytes(StandardCharsets.US_ASCII);
         byte[] s2 = "SEG_TWO_EXACT".getBytes(StandardCharsets.US_ASCII);
@@ -179,7 +179,7 @@ public class UmpAudioTapTest {
                 null
         );
         tap.feed(ByteBuffer.wrap(stream.toByteArray()));
-        assertEquals(1, captured.size());
+        assertEquals(2, captured.size());
         assertEquals(1L, captured.get(0).sequenceNumber());
 
         tap.reset();

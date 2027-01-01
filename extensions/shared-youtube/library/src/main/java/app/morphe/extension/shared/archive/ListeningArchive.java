@@ -495,6 +495,7 @@ public final class ListeningArchive {
         execute(false, db -> {
             if (version != generation.get()) return;
             db.save(range, t, a, d, accountId);
+            ArchiveOffloadClient.scheduleAutoOffload();
             probeOfflineCacheBridge(db, range.video(), accountId, version);
             db.recordDailySampleIfNeeded(Utils.getContext(), StreamAudioCapture.getStore());
             if (SharedYouTubeSettings.ARCHIVE_ART.get()) Artwork.schedule(db, version);

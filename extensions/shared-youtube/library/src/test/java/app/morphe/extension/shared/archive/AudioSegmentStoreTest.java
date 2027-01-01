@@ -321,4 +321,36 @@ public class AudioSegmentStoreTest {
         assertFalse(store.acknowledge(partial, true));
         assertTrue(new AudioSegmentStore(dir).listBestTracksFast().get(0).complete());
     }
+
+    @Test public void partSnapshotIncludesDisjointTailAndRejectsStaleAck() throws Exception {
+        var dir = temp.newFolder();
+        var store = new AudioSegmentStore(dir);
+        byte[] data = "abcdefghij".getBytes(StandardCharsets.UTF_8);
+        store.writeByteRange("vidBBBBBBBB", 140, 0, 10, data, 0, 2, 1000000);
+        store.writeByteRange("vidBBBBBBBB", 140, 7, 10, data, 7, 3, 1000000);
+        var cold = new AudioSegmentStore(dir);
+        var sent = cold.listTracks(true).get(0);
+        assertTrue(cold.exportParts(sent, (parts, duration, file) -> {
+            assertEquals(2, parts.size());
+            assertEquals(7, parts.get(1).offset());
+            assertEquals(64, parts.get(0).hash().length());
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            AudioSegmentStore.writePart(file, parts.get(1), out, new byte[8]);
+            assertArrayEquals("hij".getBytes(StandardCharsets.UTF_8), out.toByteArray());
+            cold.writeByteRange("vidBBBBBBBB", 140, 2, 10, data, 2, 5, 1000000);
+            return true;
+        }));
+        assertFalse(cold.acknowledge(sent, true, false));
+        assertTrue(cold.listTracks(true).get(0).complete());
+    }
+
+    @Test public void orphanPartsAreOffloadedButNotLocallyPlayable() throws Exception {
+        var store = new AudioSegmentStore(temp.newFolder());
+        store.writeSegment(seg("vidBBBBBBBB", 251, "webm", false, 2, new byte[]{1,2,3}), 1000000);
+        assertTrue(store.listBestTracksFast().isEmpty());
+        var sent = store.listTracks(true).get(0);
+        assertTrue(store.exportParts(sent, (parts, duration, file) -> parts.size() == 1 && parts.get(0).seq() == 2));
+        assertTrue(store.acknowledge(sent, true, false));
+        assertTrue(store.listTracks(true).isEmpty());
+    }
 }

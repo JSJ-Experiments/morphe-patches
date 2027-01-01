@@ -401,6 +401,10 @@ public final class AudioSegmentStore {
 
     /** Recover cold indexes one file at a time; do not lock out staging for an entire archive. */
     public List<TrackSummary> listBestTracksFast() {
+        return listTracks(false);
+    }
+
+    List<TrackSummary> listTracks(boolean allParts) {
         List<TrackState> snapshot;
         synchronized (this) {
             snapshot = new ArrayList<>(tracks.values());
@@ -435,7 +439,11 @@ public final class AudioSegmentStore {
                     }
                 }
             }
-            if (!candidate.hasInitSeg() || candidate.segmentCount() == 0) continue;
+            if (!allParts && (!candidate.hasInitSeg() || candidate.segmentCount() == 0)) continue;
+            if (allParts) {
+                best.put(candidate.storageKey(), candidate);
+                continue;
+            }
             String lane = t.videoId + "." + candidate.trackKey();
             TrackSummary current = best.get(lane);
             if (current == null || better(candidate, current)) best.put(lane, candidate);
@@ -513,6 +521,10 @@ public final class AudioSegmentStore {
     }
 
     public synchronized boolean acknowledge(TrackSummary sent, boolean reclaim) {
+        return acknowledge(sent, reclaim, true);
+    }
+
+    synchronized boolean acknowledge(TrackSummary sent, boolean reclaim, boolean includeInferior) {
         String key = sent.storageKey();
         TrackState track = tracks.get(key);
         if (track == null || track.identity != sent.identity() || track.fileBytes != sent.fileBytes()) return false;
@@ -522,7 +534,7 @@ public final class AudioSegmentStore {
             tracks.remove(key);
             deleteTrackFile(track);
             // An ACK for a complete track also covers inferior renditions of that exact lane.
-            if (sent.complete()) {
+            if (includeInferior && sent.complete()) {
                 var it = tracks.values().iterator();
                 while (it.hasNext()) {
                     TrackState other = it.next();
@@ -535,6 +547,75 @@ public final class AudioSegmentStore {
             }
         }
         return true;
+    }
+
+    record Part(int type, long seq, long offset, long start, long duration, int size, String hash,
+                long fileOffset) {}
+
+    interface PartsConsumer {
+        boolean send(List<Part> parts, long duration, RandomAccessFile file) throws Exception;
+    }
+
+    // Never hold the staging lock across hashing or network IO. A later append invalidates the ACK.
+    boolean exportParts(TrackSummary sent, PartsConsumer consumer) throws Exception {
+        File path;
+        RandomAccessFile file;
+        synchronized (this) {
+            TrackState track = tracks.get(sent.storageKey());
+            if (track == null || track.identity != sent.identity() || track.fileBytes != sent.fileBytes()) return false;
+            path = track.file;
+            file = new RandomAccessFile(path, "r");
+        }
+        try (file) {
+            ReadResult read = readRecords(path, true);
+            if (read.validEndOffset != sent.fileBytes() || read.records.isEmpty() || read.records.size() > 8192) return false;
+            synchronized (this) {
+                TrackState track = tracks.get(sent.storageKey());
+                if (track == null || track.identity != sent.identity() || track.fileBytes != sent.fileBytes()) return false;
+            }
+            List<Part> parts = new ArrayList<>();
+            List<CopySpan> prefix = new ArrayList<>();
+            byte[] buffer = new byte[STREAM_COPY_BUFFER];
+            var digest = java.security.MessageDigest.getInstance("SHA-256");
+            for (var r : read.records) {
+                if (r.type == TYPE_INIT_SEG) {
+                    byte[] init = new byte[r.payloadLength];
+                    file.seek(r.payloadOffset);
+                    file.readFully(init);
+                    if (DrmDetector.isEncryptedInitSegment(init, 0, init.length, sent.container())) return false;
+                }
+                file.seek(r.payloadOffset);
+                for (int left = r.payloadLength; left > 0;) {
+                    int n = Math.min(left, buffer.length);
+                    file.readFully(buffer, 0, n);
+                    digest.update(buffer, 0, n);
+                    left -= n;
+                }
+                parts.add(new Part(r.type, r.sequenceNumber, r.startRange, r.startMs, r.durationMs,
+                        r.payloadLength, hex(digest.digest()), r.payloadOffset));
+            }
+            if (parts.get(0).type == TYPE_BYTE_RANGE) {
+                parts.sort(Comparator.comparingLong(Part::offset));
+                long end = 0;
+                for (Part part : parts) {
+                    if (part.offset != end || end >= DRM_PROBE_BYTES) break;
+                    prefix.add(new CopySpan(part.fileOffset, part.size));
+                    end += part.size;
+                }
+                if (end > 0 && isAssembledPrefixEncrypted(path, prefix, sent.container())) return false;
+            }
+            return consumer.send(parts, read.duration, file);
+        }
+    }
+
+    static String hex(byte[] bytes) {
+        StringBuilder result = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) result.append(Character.forDigit((b & 255) >>> 4, 16)).append(Character.forDigit(b & 15, 16));
+        return result.toString();
+    }
+
+    static void writePart(RandomAccessFile file, Part part, OutputStream out, byte[] buffer) throws IOException {
+        copySlice(file, part.fileOffset, part.size, out, buffer);
     }
 
     public boolean exportTrack(TrackSummary sent, StreamConsumer consumer) throws IOException {

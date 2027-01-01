@@ -193,6 +193,7 @@ final class UmpAudioTap {
 
     @Nullable
     private ActiveSegment currentMediaTarget;
+    private long currentHeaderId;
 
     UmpAudioTap(Filter filter, Sink sink, int maxSegmentBytes, @Nullable String fallbackVideoId) {
         this(filter, sink, maxSegmentBytes, fallbackVideoId, null);
@@ -293,6 +294,7 @@ final class UmpAudioTap {
                         }
                     } else {
                         if (metrics != null) currentObservation = observation(headerId);
+                        currentHeaderId = headerId;
                         ActiveSegment target = getSlot(headerId);
                         if (target != null && !target.aborted) {
                             currentMediaTarget = target;
@@ -427,6 +429,11 @@ final class UmpAudioTap {
     }
 
     private void finishPart() {
+        // NetFetch can disappear without MEDIA_END, reuse or reset (e.g. an app switch).
+        if (currentMediaTarget != null && currentMediaTarget.isCompleteByContentLength()) {
+            removeSlot(currentHeaderId);
+            releaseSlot(currentMediaTarget, true);
+        }
         Observation o = currentObservation;
         currentObservation = null;
         if (metrics != null && o != null && o.expected > 0 && o.seen >= o.expected) {

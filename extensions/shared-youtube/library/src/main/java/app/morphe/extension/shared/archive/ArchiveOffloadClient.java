@@ -56,16 +56,22 @@ final class ArchiveOffloadClient {
         return running.get();
     }
 
+    private static final AtomicBoolean deferred = new AtomicBoolean();
+
+    // Coalesce background/stop callbacks and trailing telemetry. No polling when idle.
     static void scheduleAutoOffload() {
-        long now = SystemClock.elapsedRealtime();
-        if (now - lastAutoAttemptElapsedMs < AUTO_THROTTLE_MS) {
-            return;
-        }
-        if (!SyncPolicy.canOffloadNow(false)) {
-            return;
-        }
-        lastAutoAttemptElapsedMs = now;
-        runAsync(false, null);
+        if (!SharedYouTubeSettings.ARCHIVE_OFFLOAD_ENABLED.get() || !ListeningArchive.enabled()) return;
+        if (!deferred.compareAndSet(false, true)) return;
+        long wait = lastAutoAttemptElapsedMs == 0 ? 0 :
+                lastAutoAttemptElapsedMs + AUTO_THROTTLE_MS - SystemClock.elapsedRealtime();
+        long version = ListeningArchive.currentGeneration();
+        Utils.runOnMainThreadDelayed(() -> {
+            deferred.set(false);
+            if (version != ListeningArchive.currentGeneration() || !ListeningArchive.enabled()) return;
+            lastAutoAttemptElapsedMs = SystemClock.elapsedRealtime();
+            if (running.get()) scheduleAutoOffload();
+            else runAsync(false, null);
+        }, Math.max(3500, wait));
     }
 
     static void triggerManualOffload(@Nullable Callback callback) {
@@ -91,7 +97,7 @@ final class ArchiveOffloadClient {
                     finish(callback, false, "Offload deferred by device rules");
                     return;
                 }
-                String summary = executeOffloadCycle();
+                String summary = executeOffloadCycle(manual);
                 finish(callback, true, summary);
             } catch (Exception ex) {
                 Logger.printDebug(() -> "Archive offload failed: " + ex.getMessage());
@@ -206,20 +212,20 @@ final class ArchiveOffloadClient {
         }
     }
 
-    private static String executeOffloadCycle() throws Exception {
+    private static String executeOffloadCycle(boolean manual) throws Exception {
         try {
-            return executeOffloadCycleOnce();
+            return executeOffloadCycleOnce(manual);
         } catch (UnauthorizedException ex) {
             // If token was rotated/revoked while auto-enroll secret is present, re-enroll once transparently.
             if (SyncPolicy.hasEnrollSecret()) {
                 SharedYouTubeSettings.ARCHIVE_SERVER_TOKEN.save("");
-                return executeOffloadCycleOnce();
+                return executeOffloadCycleOnce(manual);
             }
             throw ex;
         }
     }
 
-    private static String executeOffloadCycleOnce() throws Exception {
+    private static String executeOffloadCycleOnce(boolean manual) throws Exception {
         String baseUrl = SyncPolicy.getServerUrl();
         String deviceName = SyncPolicy.getDeviceName();
         String appId = AppCheckPatch.IS_YOUTUBE_MUSIC ? "youtube_music" : "youtube";
@@ -321,6 +327,74 @@ final class ArchiveOffloadClient {
 
         boolean reclaimOffloaded = SharedYouTubeSettings.ARCHIVE_RECLAIM_OFFLOADED.get();
         int offloadedAudio = 0, reclaimedAudio = 0, offloadedThumbs = 0;
+        if (audioStore != null && missingResp.optInt("parts_protocol") == 1) {
+            // A manual press can drain a normal backlog; cap both the requests and source bytes.
+            long remainingBytes = manual ? 256L << 20 : 64L << 20;
+            for (var track : audioStore.listTracks(true)) {
+                if (offloadedAudio >= (manual ? 100 : MAX_BLOBS_PER_CYCLE) || remainingBytes <= 0) {
+                    scheduleAutoOffload();
+                    break;
+                }
+                if (track.serverAcked() && !reclaimOffloaded) continue;
+                remainingBytes -= track.fileBytes();
+                boolean[] complete = {false};
+                if (!audioStore.exportParts(track, (parts, duration, file) -> {
+                    JSONArray rows = new JSONArray();
+                    for (var part : parts) {
+                        rows.put(new JSONArray().put(part.type()).put(part.seq()).put(part.offset())
+                                .put(part.start()).put(part.duration()).put(part.size()).put(part.hash()));
+                    }
+                    JSONObject manifest = new JSONObject().put("video", track.videoId()).put("track", track.trackKey())
+                            .put("itag", track.itag()).put("container", track.container()).put("duration", duration)
+                            .put("installation", batch.installationId()).put("parts", rows);
+                    JSONObject check = postJson(baseUrl + "/v1/parts/missing", token, appId, deviceName, appVersion, manifest);
+                    JSONArray missing = check.getJSONArray("missing");
+                    Set<String> needed = new HashSet<>();
+                    for (int i = 0; i < missing.length(); i++) needed.add(missing.getString(i));
+                    manifest.put("send", missing);
+                    byte[] header = manifest.toString().getBytes(StandardCharsets.UTF_8);
+                    long length = 4L + header.length;
+                    Set<String> counted = new HashSet<>();
+                    for (var part : parts) if (needed.contains(part.hash()) && counted.add(part.hash())) length += part.size();
+                    String expected = AudioSegmentStore.hex(java.security.MessageDigest.getInstance("SHA-256").digest(header));
+                    HttpURLConnection c = openBlobPut(baseUrl + "/v1/parts", token, appId, deviceName,
+                            appVersion, track.container(), track.itag(), "stream", "");
+                    try {
+                        c.setInstanceFollowRedirects(false);
+                        c.setFixedLengthStreamingMode(length);
+                        try (var out = new java.io.DataOutputStream(c.getOutputStream())) {
+                            out.writeInt(header.length);
+                            out.write(header);
+                            byte[] buffer = new byte[32768];
+                            for (var part : parts) if (needed.remove(part.hash())) {
+                                AudioSegmentStore.writePart(file, part, out, buffer);
+                            }
+                        }
+                        if (c.getResponseCode() != 200) return false;
+                        try (InputStream in = c.getInputStream()) {
+                            JSONObject ack = new JSONObject(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+                            if (!ack.optBoolean("ok") || !expected.equals(ack.optString("manifest_sha256"))) return false;
+                            complete[0] = ack.optBoolean("complete");
+                            return true;
+                        }
+                    } finally {
+                        c.disconnect();
+                    }
+                })) continue;
+                offloadedAudio++;
+                if (complete[0]) StreamAudioCapture.markServerKnown(track.videoId(), track.trackKey(), track.itag());
+                // The receipt covers every original record, not just a playable prefix.
+                boolean reclaim = reclaimOffloaded;
+                if (audioStore.acknowledge(track, reclaim, false)) {
+                    if (reclaim) reclaimedAudio++;
+                    ListeningArchive.queryBlocking(db -> {
+                        db.markAudioSynced(track.videoId(), track.trackKey(), track.itag(), ArchiveStore.SOURCE_STREAM);
+                        return Boolean.TRUE;
+                    });
+                }
+            }
+            stagedTracks = List.of(); // Never upload the same stream again through the legacy blob path.
+        }
         for (var track : stagedTracks) {
             String vid = track.videoId(), variant = track.trackKey();
             if (variant.isEmpty() && offline.containsKey(vid)) continue;
@@ -383,10 +457,12 @@ final class ArchiveOffloadClient {
             settingsNote = SettingsSync.syncNow(baseUrl, token, appId, deviceName, appVersion);
         }
 
+        if (pushedEvents >= 200 || pushedSpans >= 200 || offloadedAudio >= MAX_BLOBS_PER_CYCLE
+                || offloadedThumbs >= MAX_BLOBS_PER_CYCLE) scheduleAutoOffload();
         StringBuilder summary = new StringBuilder();
         summary.append("Offloaded ").append(offloadedAudio).append(" audio");
         if (reclaimedAudio > 0) summary.append(" (").append(reclaimedAudio).append(" reclaimed)");
-        summary.append(", ").append(pushedSpans).append(" spans, ").append(offloadedThumbs).append(" covers");
+        summary.append(", ").append(pushedSpans).append(" spans, ").append(pushedEvents).append(" events, ").append(offloadedThumbs).append(" covers");
         if (!settingsNote.isEmpty()) summary.append(" · ").append(settingsNote);
 
         String finalSummary = summary.toString();
