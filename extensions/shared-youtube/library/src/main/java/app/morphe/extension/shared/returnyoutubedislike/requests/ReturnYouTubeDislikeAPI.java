@@ -297,6 +297,14 @@ public class ReturnYouTubeDislikeAPI {
                 JSONObject json = Requester.parseJSONObject(connection);
                 try {
                     RYDVoteData votingData = new RYDVoteData(json);
+                    try {
+                        if (videoId.equals(votingData.videoId)) {
+                            app.morphe.extension.shared.archive.ListeningArchive.recordEvent("ryd_estimate", videoId,
+                                    new JSONObject().put("likes",votingData.getLikeCount())
+                                            .put("dislikes",votingData.getDislikeCount())
+                                            .put("views",votingData.viewCount).toString());
+                        }
+                    } catch (Exception ignored) {}
                     updateRateLimitAndStats(timeNetworkCallStarted, false, false);
                     Logger.printDebug(() -> "Voting data fetched: " + votingData);
                     return votingData;

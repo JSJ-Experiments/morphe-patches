@@ -25,6 +25,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import app.morphe.extension.music.settings.Settings;
 import app.morphe.extension.shared.Logger;
+import app.morphe.extension.shared.archive.ListeningArchive;
+import app.morphe.extension.shared.innertube.utils.AuthUtils;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.returnyoutubedislike.requests.RYDVoteData;
 import app.morphe.extension.shared.returnyoutubedislike.requests.ReturnYouTubeDislikeAPI;
@@ -149,12 +151,14 @@ public final class QueueLikeFilterPatch {
      */
     public static void setQueue(@NonNull QueueAccess queue) {
         queueRef = new WeakReference<>(queue);
+        archiveQueue();
     }
 
     /**
      * Injection point. Called by every queue listener callback.
      */
     public static void onQueueChanged() {
+        archiveQueue();
         scheduleScan(0);
     }
 
@@ -188,6 +192,7 @@ public final class QueueLikeFilterPatch {
      * Injection point. Called when another song starts playing.
      */
     public static void onVideoIdChanged(@Nullable String videoId) {
+        archiveQueue();
         scheduleScan(0);
     }
 
@@ -204,6 +209,54 @@ public final class QueueLikeFilterPatch {
         playlistId = newPlaylistId;
         playlistIdKnown = true;
         scheduleScan(0);
+    }
+
+    private static final AtomicBoolean archiveScheduled = new AtomicBoolean();
+    private static String lastQueue;
+    private static Object lastOwner;
+
+    private static void archiveQueue() {
+        if (!Settings.ARCHIVE_ENABLED.get() || AuthUtils.isIncognito()
+                || !archiveScheduled.compareAndSet(false,true)) return;
+        Object owner = AuthUtils.getAccountEpoch();
+        Object profile = ListeningArchive.profileEpoch();
+        long version = ListeningArchive.currentGeneration();
+        try {
+            worker.schedule(() -> {
+                archiveScheduled.set(false);
+                try {
+                    QueueAccess queue = queueRef.get();
+                    if (queue == null || !Settings.ARCHIVE_ENABLED.get() || AuthUtils.isIncognito()) return;
+                    String[] result = runOnQueueExecutor(queue, () -> {
+                        listenToLanes(queue);
+                        int index = queue.patch_likeFilterCurrentIndex();
+                        String currentId = null;
+                        org.json.JSONObject json = new org.json.JSONObject().put("current_index",index);
+                        for (int lane : LANES) {
+                            List<?> items = queue.patch_likeFilterLaneItems(lane);
+                            if (items == null) continue;
+                            int start = lane == MAIN_LANE ? Math.max(0,index-16) : 0;
+                            org.json.JSONArray ids = new org.json.JSONArray();
+                            for (int i=start; i<Math.min(items.size(),start+80); i++) {
+                                String id = queue.patch_likeFilterVideoId(items.get(i));
+                                if (id == null || id.length()!=11) id = "";
+                                if (lane == MAIN_LANE && i==index) currentId=id;
+                                ids.put(id);
+                            }
+                            String name = lane == MAIN_LANE ? "main" : "autoplay";
+                            json.put(name,ids).put(name+"_start",start).put(name+"_size",items.size());
+                        }
+                        return new String[]{currentId,json.toString()};
+                    });
+                    if (owner!=AuthUtils.getAccountEpoch() || profile!=ListeningArchive.profileEpoch()
+                            || version!=ListeningArchive.currentGeneration() || result[0]==null || result[0].isEmpty()
+                            || (owner==lastOwner && result[1].equals(lastQueue))) return;
+                    ListeningArchive.recordEvent("queue_snapshot",result[0],result[1]);
+                    lastQueue=result[1];
+                    lastOwner=owner;
+                } catch (Exception ignored) {}
+            }, 500, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException ignored) { archiveScheduled.set(false); }
     }
 
     private static void scheduleScan(long delayMilliseconds) {

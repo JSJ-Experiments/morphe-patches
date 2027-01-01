@@ -151,6 +151,15 @@ public class SBRequester {
                     }
                     return builder.toString();
                 });
+                try {
+                    JSONArray saved = new JSONArray();
+                    for (SponsorSegment part : segments) {
+                        if (saved.length()>=60) break;
+                        saved.put(new JSONArray().put(part.category.name()).put(part.start).put(part.end));
+                    }
+                    app.morphe.extension.shared.archive.ListeningArchive.recordEvent("sponsorblock",videoId,
+                            new JSONObject().put("segments",saved).toString());
+                } catch (Exception ignored) {}
                 runVipCheckInBackgroundIfNeeded();
             } else if (responseCode == HTTP_STATUS_CODE_NOT_FOUND) {
                 // no segments are found.  a normal response

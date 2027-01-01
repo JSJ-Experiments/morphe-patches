@@ -29,15 +29,27 @@ final class Artwork {
 
     private static boolean ready() {
         if (!ListeningArchive.enabled() || !SharedYouTubeSettings.ARCHIVE_ART.get()) return false;
+        return readyNetwork(false);
+    }
+
+    static boolean assetReady() {
+        return readyNetwork(true);
+    }
+
+    private static boolean readyNetwork(boolean ethernet) {
         Context c = Utils.getContext();
         BatteryManager power = c.getSystemService(BatteryManager.class);
-        if (power == null || !allowed(SharedYouTubeSettings.ARCHIVE_CHARGING.get(), power.isCharging(),
+        android.content.Intent battery = c.registerReceiver(null,
+                new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+        boolean mainsOnly = battery != null && !battery.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true);
+        if (power == null || !allowed(SharedYouTubeSettings.ARCHIVE_CHARGING.get(), mainsOnly || power.isCharging(),
                 power.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY),
                 SharedYouTubeSettings.ARCHIVE_MIN_BATTERY.get())) return false;
         ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
         if (cm == null) return false;
         NetworkCapabilities caps = cm.getNetworkCapabilities(cm.getActiveNetwork());
-        return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        return caps != null && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                || ethernet && caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
                 && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
                 && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                 && new StatFs(c.getFilesDir().getPath()).getAvailableBytes() > 500L * 1024 * 1024;

@@ -13,6 +13,8 @@ public final class ArchiveHook {
     public static void onTick(long position) {
         try {
             if (!ListeningArchive.recording()) return;
+            ListeningArchive.surface(VideoInformation.isShortsPlayerInFront() ? "shorts" :
+                    app.morphe.extension.youtube.shared.PlayerType.getCurrent().name());
             ListeningArchive.tick(VideoInformation.getVideoId(), position, VideoInformation.getVideoLength(),
                     VideoInformation.getVideoTitle(), VideoInformation.getChannelName());
         } catch (RuntimeException ex) {

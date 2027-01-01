@@ -90,6 +90,16 @@ public final class SmartDownloadsPatch {
      * Injection point.
      */
     public static void onLikeClicked(@Nullable String serviceName, @Nullable String videoId) {
+        try {
+            String action = switch (serviceName == null ? "" : serviceName) {
+                case "like/like" -> "like";
+                case "like/removelike" -> "unlike";
+                case "like/dislike" -> "dislike";
+                default -> null;
+            };
+            if (action != null && videoId != null && videoId.matches("[a-zA-Z0-9_-]{11}"))
+                app.morphe.extension.shared.archive.ListeningArchive.recordEvent(action, videoId, "{}");
+        } catch (RuntimeException ignored) {}
         if (!Settings.SMART_DOWNLOADS.get()) return;
         try {
             SmartDownloadsManager.getInstance().onLikeClicked(serviceName, videoId);

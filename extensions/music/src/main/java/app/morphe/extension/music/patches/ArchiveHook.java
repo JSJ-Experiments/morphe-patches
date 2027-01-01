@@ -14,6 +14,7 @@ public final class ArchiveHook {
     public static void onTick(long position) {
         try {
             if (!ListeningArchive.recording()) return;
+            ListeningArchive.surface("music");
             ListeningArchive.tick(VideoInformation.getVideoId(), position, VideoInformation.getVideoLength(),
                     null, null);
         } catch (RuntimeException ex) {

@@ -139,6 +139,10 @@ public final class CastingPatch {
      * Injection point.
      */
     public static boolean deferAudioFocusChange(AudioManager.OnAudioFocusChangeListener listener, int focusChange) {
+        try {
+            app.morphe.extension.shared.archive.ListeningArchive.recordEvent("audio_focus",null,
+                    "{\"change\":" + focusChange + "}");
+        } catch (RuntimeException ignored) {}
         return SpeakerManager.deferAudioFocusChange(listener, focusChange);
     }
 

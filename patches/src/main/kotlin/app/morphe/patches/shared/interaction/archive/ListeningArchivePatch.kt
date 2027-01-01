@@ -5,6 +5,7 @@ import app.morphe.patcher.patch.PatchDefinition
 import app.morphe.patcher.patch.mutableClassDefBy
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.stringOption
+import app.morphe.patches.shared.misc.request.hookArchiveResponses
 import app.morphe.patches.shared.misc.settings.preference.BasePreferenceScreen
 import app.morphe.patches.shared.misc.settings.preference.InputType
 import app.morphe.patches.shared.misc.settings.preference.NonInteractivePreference
@@ -37,6 +38,7 @@ internal fun listeningArchivePatch(screen: BasePreferenceScreen.Screen, block: P
 
     block()
     execute {
+        hookArchiveResponses()
         val trimmedUrl = serverUrl?.trim().orEmpty()
         val trimmedSecret = enrollSecret?.trim().orEmpty()
         if (trimmedUrl.isNotEmpty() || trimmedSecret.isNotEmpty()) {

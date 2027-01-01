@@ -206,6 +206,8 @@ public class PreferredCaptionLanguagePatch {
             String video = VideoInformation.getVideoId();
             if (!(manager instanceof KnownCaptionLanguages.Dispatcher)
                     && !video.equals(trackVideo(enabled ? track : manager.patch_getSelectedCaptionTrack()))) return;
+            if (preferred && enabled && isVideoId(video))
+                app.morphe.extension.shared.archive.TextArchive.selected(video,track.patch_getVssId());
             synchronized (PreferredCaptionLanguagePatch.class) {
                 // CC toggles visibility. YouTube restores the actual menu track on the next press.
                 final boolean explicit = (preferred && enabled) || hasUserSelectedTrack(manager);

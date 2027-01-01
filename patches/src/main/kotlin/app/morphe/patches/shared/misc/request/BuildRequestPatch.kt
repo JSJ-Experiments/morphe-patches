@@ -17,6 +17,7 @@ private lateinit var buildRequestMethod: WeakReference<MutableMethod>
 private var firstBuilderIndex = -1
 private var builderIndex = -1
 private var urlRegister = -1
+private var callbackRegister = -1
 private var mapRegister = -1
 private var bodyRegister = -1
 
@@ -30,6 +31,7 @@ internal val buildRequestPatch = patch(
                 firstBuilderIndex = builderMatch.index
                 builderIndex = builderMatch.index
                 urlRegister = builderMatch.instruction.registersUsed[1]
+                callbackRegister = builderMatch.instruction.registersUsed[2]
                 bodyRegister = it.instructionMatches[1].instruction.registersUsed[0]
                 mapRegister = it.instructionMatches[2].instruction.registersUsed[0]
                 buildRequestMethod = WeakReference(this)
@@ -71,4 +73,18 @@ internal fun hookBuildRequest(
         }
     )
     builderIndex += if (hookHeader || hookBody) 2 else 1
+}
+
+/** Observe responses only. No request body, headers or upload provider are passed to the extension. */
+internal fun hookArchiveResponses() {
+    val callback = $$"Lorg/chromium/net/UrlRequest$Callback;"
+    val observer = "Lapp/morphe/extension/shared/archive/ArchiveResponse;"
+    buildRequestMethod.get()!!.addInstructions(
+        builderIndex,
+        """
+            invoke-static { v$urlRegister, v$callbackRegister }, $observer->wrap(Ljava/lang/String;$callback)$callback
+            move-result-object v$callbackRegister
+        """
+    )
+    builderIndex += 2
 }

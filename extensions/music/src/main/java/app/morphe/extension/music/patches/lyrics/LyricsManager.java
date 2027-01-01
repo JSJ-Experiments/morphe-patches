@@ -70,6 +70,7 @@ import app.morphe.extension.music.settings.Settings;
 import app.morphe.extension.music.shared.LocalMedia;
 import app.morphe.extension.music.shared.VideoInformation;
 import app.morphe.extension.shared.Logger;
+import app.morphe.extension.shared.archive.TextArchive;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.settings.BaseSettings;
 import app.morphe.extension.shared.theme.ThemeFilterPatch;
@@ -2761,6 +2762,17 @@ public final class LyricsManager {
         currentLyrics = lyrics;
 
         LRCRedProvider.onDisplayed(lyrics);
+        if (lyrics != null && lyrics.synced() && !lyrics.isEmpty()) {
+            try {
+                var lines = lyrics.lines();
+                TextArchive.lyrics(getActiveVideoId(), lyrics.providerName(), new TextArchive.TimedLines() {
+                    public int count() { return lines.size(); }
+                    public long start(int i) { return lines.get(i).startTimeMs(); }
+                    public long end(int i) { return lines.get(i).endTimeMs(); }
+                    public String text(int i) { return lines.get(i).text(); }
+                });
+            } catch (RuntimeException ignored) {}
+        }
 
         // A re-time only stays revertible while its result is still what is on screen.
         SyncPatch patch = activeSyncPatch;

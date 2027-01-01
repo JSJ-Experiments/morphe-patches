@@ -53,7 +53,7 @@ public final class ListeningArchive {
     private static Object epoch;
     private static volatile Object profileEpoch; // Null until primary-account changes are observable.
 
-    static Object profileEpoch() { return profileEpoch; }
+    public static Object profileEpoch() { return profileEpoch; }
 
     // SharedPreferences holds listeners weakly. A primary-account switch need not change pageId.
     private static final SharedPreferences.OnSharedPreferenceChangeListener accountListener = (prefs, key) -> {
@@ -147,7 +147,7 @@ public final class ListeningArchive {
         Utils.runOnMainThread(() -> Utils.showToastShort(str(success ? "morphe_archive_done" : "morphe_archive_error")));
     }
 
-    static long currentGeneration() {
+    public static long currentGeneration() {
         return generation.get();
     }
 
@@ -247,7 +247,10 @@ public final class ListeningArchive {
                 @Override
                 public void onActivityStarted(@NonNull Activity a) {
                     lastActivity = new WeakReference<>(a);
-                    startedActivities.incrementAndGet();
+                    if (startedActivities.getAndIncrement() == 0) {
+                        PlaybackContext.foreground(true);
+                        if (enabled()) execute(false,db -> TextArchive.schedule(db,historyAccount()));
+                    }
                 }
 
                 @Override
@@ -262,6 +265,7 @@ public final class ListeningArchive {
                 public void onActivityStopped(@NonNull Activity a) {
                     if (startedActivities.decrementAndGet() <= 0) {
                         startedActivities.set(0);
+                        PlaybackContext.foreground(false);
                         onAppBackground();
                     }
                 }
@@ -272,6 +276,7 @@ public final class ListeningArchive {
                 @Override
                 public void onActivityDestroyed(@NonNull Activity a) {}
             });
+            PlaybackContext.register(app);
             app.registerComponentCallbacks(new ComponentCallbacks2() {
                 @Override
                 public void onTrimMemory(int level) {
@@ -414,6 +419,10 @@ public final class ListeningArchive {
         }
     }
 
+    public static void surface(String value) {
+        PlaybackContext.surface(value);
+    }
+
     public static synchronized void tick(String video, long position, long length, String name, String channel) {
         if (!recording() || !BaseVideoInformation.isVideoId(video) || position < 0) {
             flushLocked(true, false);
@@ -423,6 +432,8 @@ public final class ListeningArchive {
         long now = SystemClock.elapsedRealtime();
         PlaybackRanges.Range range = ranges.sample(video, position, now, System.currentTimeMillis(),
                 length > 0 ? length : video.equals(current) ? duration : 0);
+        if (ranges.heardCurrentPlay())
+            PlaybackContext.tick(video, startedActivities.get() > 0, now, !video.equals(current));
         if (range != null && !video.equals(range.video())) persist(range, cachedAccountId);
         if (!video.equals(current)) {
             if (!current.isEmpty()) health.reset();
@@ -503,6 +514,8 @@ public final class ListeningArchive {
             probeOfflineCacheBridge(db, range.video(), accountId, version);
             db.recordDailySampleIfNeeded(Utils.getContext(), StreamAudioCapture.getStore());
             if (SharedYouTubeSettings.ARCHIVE_ART.get()) Artwork.schedule(db, version);
+            TextArchive.drain(db, accountId, range.video());
+            TextArchive.schedule(db, accountId);
         });
     }
 

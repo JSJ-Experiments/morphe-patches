@@ -279,6 +279,7 @@ final class ArchiveOffloadClient {
         // Step 2: Read pending batch from SQLite on archive IO thread.
         ArchiveStore.PendingBatch batch = ListeningArchive.queryBlocking(db -> {
             db.applyForgotten(missingResp.optJSONArray("forgotten"));
+            TextArchive.schedule(db, ListeningArchive.historyAccount());
             return db.readPendingBatch(200);
         });
         int pushedSpans = 0;

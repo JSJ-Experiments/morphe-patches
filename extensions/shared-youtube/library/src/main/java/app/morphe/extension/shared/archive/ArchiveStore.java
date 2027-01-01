@@ -46,6 +46,7 @@ final class ArchiveStore {
         dbFile = new File(context.getNoBackupFilesDir(), DB_NAME);
         db = SQLiteDatabase.openOrCreateDatabase(dbFile, null);
         db.enableWriteAheadLogging();
+        TextArchive.init(db);
         db.execSQL("CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,title TEXT,artist TEXT," +
                 "duration INTEGER,last_seen INTEGER,retry INTEGER DEFAULT 0)");
         db.execSQL("CREATE TABLE IF NOT EXISTS spans(video TEXT,started INTEGER,from_ms INTEGER," +
@@ -121,6 +122,8 @@ final class ArchiveStore {
         db.execSQL("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
     }
 
+    SQLiteDatabase textDatabase() { return db; }
+
     private boolean forgotten(long start, long elapsed) {
         try (Cursor c = db.rawQuery("SELECT 1 FROM forgotten WHERE lo<? AND hi>? LIMIT 1",
                 new String[]{Long.toString(start + Math.max(1, elapsed)), Long.toString(start)})) {
@@ -146,9 +149,13 @@ final class ArchiveStore {
                 db.execSQL("INSERT OR IGNORE INTO forgotten_videos SELECT video FROM events WHERE " + events, args);
                 db.delete("spans", spans, args);
                 db.delete("events", events, args);
+                db.delete("cues", events, args);
             }
             db.execSQL("DELETE FROM media WHERE id IN forgotten_videos AND id NOT IN " +
                     "(SELECT video FROM spans UNION SELECT video FROM events WHERE video IS NOT NULL)");
+            db.execSQL("DELETE FROM text_jobs WHERE video IN forgotten_videos AND NOT EXISTS " +
+                    "(SELECT 1 FROM spans WHERE spans.video=text_jobs.video AND spans.account_id=text_jobs.account)");
+            db.execSQL("DELETE FROM caption_retry WHERE video IN forgotten_videos");
             db.execSQL("DROP TABLE forgotten_videos");
             db.setTransactionSuccessful();
         } finally {
@@ -179,6 +186,7 @@ final class ArchiveStore {
             db.execSQL(TimelineSql.INSERT, new Object[]{span, play, r.revision(), play, offset,
                     r.video(), r.started(), r.from(), r.to(), r.elapsed(), safeAccount,
                     processPrefix + r.session(), r.speedMilli() == 0 ? null : r.speedMilli()});
+            TextArchive.observed(this,safeAccount,r.video(),r.started(),title,artist,duration);
             if (r.revision() > 1) {
                 db.execSQL(TimelineSql.REVISE, new Object[]{r.to(), r.elapsed(), r.revision(), span, r.revision()});
             }
@@ -539,6 +547,18 @@ final class ArchiveStore {
                         c.isNull(5) ? null : c.getInt(5), c.getLong(7), ranges));
             }
         }
+        if (anchor==0 && !query.isEmpty()) {
+            try (Cursor c=db.rawQuery("SELECT c.video,m.title,c.start,c.duration,c.body,c.lang,c.ts FROM cues c " +
+                    "LEFT JOIN media m ON m.id=c.video WHERE c.account=? AND c.body LIKE ? ESCAPE '!' ORDER BY c.ts DESC,c.start LIMIT 50",
+                    new String[]{account,TimelineSql.pattern(query)})) {
+                while (c.moveToNext()) {
+                    long start=c.getLong(2), duration=Math.max(0,c.getLong(3));
+                    String name=(c.isNull(1)?c.getString(0):c.getString(1))+" · "+c.getString(5)+"\n"+c.getString(4);
+                    result.add(new Item(-1,c.getString(0),name,c.getLong(6),0,duration,
+                            java.util.Collections.singletonList(new long[]{start,start+duration})));
+                }
+            }
+        }
         return result;
     }
 
@@ -565,12 +585,13 @@ final class ArchiveStore {
     }
 
     void clear() {
+        TextArchive.clearPending();
         lastSampledDayEpoch = -1;
         // seq is local to this history. A clear starts a new lane rather than reusing server positions.
         String nextId = java.util.UUID.randomUUID().toString();
         db.beginTransaction();
         try {
-            for (String table : new String[]{"spans", "media", "art", "audio_tracks", "events", "storage_samples"}) {
+            for (String table : new String[]{"spans", "media", "art", "audio_tracks", "events", "storage_samples", "cues", "text_jobs", "caption_retry"}) {
                 db.delete(table, null, null);
             }
             writeMeta("installation_id", nextId);

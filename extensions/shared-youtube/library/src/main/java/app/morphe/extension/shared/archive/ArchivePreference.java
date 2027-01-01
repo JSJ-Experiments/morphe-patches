@@ -271,7 +271,7 @@ public final class ArchivePreference extends Preference {
                     }, (d, i) -> {
                         if (!sameProfile(epoch, account)) return;
                         var item = items.get(i);
-                        if (anchor == 0) results(query, item.seq());
+                        if (anchor == 0 && item.seq() > 0) results(query, item.seq());
                         else chooseRange(item, epoch, account);
                     });
                     dialog.setNegativeButton(android.R.string.cancel, null).show();
