@@ -26,6 +26,8 @@ import org.json.JSONObject;
 
 import java.text.DateFormat;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.SimpleTimeZone;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
@@ -208,11 +210,12 @@ public final class ArchivePreference extends Preference {
                 .setNegativeButton(android.R.string.cancel, null).show();
     }
 
-    private static boolean sameProfile(Object epoch) {
-        return epoch == AuthUtils.getAccountEpoch() && !AuthUtils.isIncognito();
+    private static boolean sameProfile(Object epoch, String account) {
+        return epoch == AuthUtils.getAccountEpoch() && account.equals(ListeningArchive.historyAccount());
     }
 
     private void results(String query, long anchor) {
+        if (AuthUtils.isIncognito()) return;
         Object epoch = AuthUtils.getAccountEpoch();
         ListeningArchive.execute(true, db -> {
             String account = ListeningArchive.historyAccount();
@@ -222,26 +225,35 @@ public final class ArchivePreference extends Preference {
             DateFormat date = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT);
             BitmapFactory.Options options = new BitmapFactory.Options();
             options.inSampleSize = 4;
+            var decoded = new HashMap<String, BitmapDrawable>();
+            Date time = new Date(0);
+            int previousOffset = Integer.MIN_VALUE;
             for (int i = 0; i < items.size(); i++) {
                 var item = items.get(i);
                 int offset = item.offset() == null ? 0 : item.offset();
-                date.setTimeZone(new java.util.SimpleTimeZone(offset * 60000, "recorded"));
+                if (previousOffset != offset) {
+                    date.setTimeZone(new SimpleTimeZone(offset * 60000, "recorded"));
+                    previousOffset = offset;
+                }
+                time.setTime(item.started());
                 labels[i] = (anchor == item.seq() ? "▶ " : "") + item.label() + "\n"
-                        + date.format(new Date(item.started()))
+                        + date.format(time)
                         + " · " + DateUtils.formatElapsedTime(item.listened() / 1000)
                         + (item.offset() == null ? " UTC · " + str("morphe_archive_legacy") : "");
                 if (!item.ranges().isEmpty()) {
                     labels[i] += "\n" + rangeLabel(item.ranges().get(0))
                             + (item.ranges().size() > 1 ? " …" : "");
                 }
-                byte[] jpeg = item.thumbnail();
-                if (jpeg != null) {
-                    var bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, options);
-                    if (bitmap != null) covers[i] = new BitmapDrawable(getContext().getResources(), bitmap);
+                if (anchor == 0) continue;
+                if (!decoded.containsKey(item.id())) {
+                    byte[] jpeg = db.cover(item.id());
+                    var bitmap = jpeg == null ? null : BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, options);
+                    decoded.put(item.id(), bitmap == null ? null : new BitmapDrawable(getContext().getResources(), bitmap));
                 }
+                covers[i] = decoded.get(item.id());
             }
             Utils.runOnMainThread(() -> {
-                if (getPreferenceManager() == null || !sameProfile(epoch)) return;
+                if (getPreferenceManager() == null || !sameProfile(epoch, account)) return;
                 try {
                     AlertDialog.Builder dialog = new AlertDialog.Builder(getContext()).setTitle(anchor == 0
                             ? getTitle() : str("morphe_archive_around") + " · " + android.os.Build.MODEL
@@ -257,10 +269,10 @@ public final class ArchivePreference extends Preference {
                             return row;
                         }
                     }, (d, i) -> {
-                        if (!sameProfile(epoch)) return;
+                        if (!sameProfile(epoch, account)) return;
                         var item = items.get(i);
                         if (anchor == 0) results(query, item.seq());
-                        else chooseRange(item, epoch);
+                        else chooseRange(item, epoch, account);
                     });
                     dialog.setNegativeButton(android.R.string.cancel, null).show();
                 } catch (RuntimeException ex) {
@@ -275,8 +287,9 @@ public final class ArchivePreference extends Preference {
                 + DateUtils.formatElapsedTime(range[1] / 1000);
     }
 
-    private void chooseRange(ArchiveStore.Item item, Object epoch) {
+    private void chooseRange(ArchiveStore.Item item, Object epoch, String account) {
         var ranges = item.ranges();
+        if (ranges.isEmpty()) return;
         if (ranges.size() == 1) {
             open(item.id(), ranges.get(0)[0]);
             return;
@@ -286,7 +299,7 @@ public final class ArchivePreference extends Preference {
         if (ranges.size() > labels.length) labels[labels.length - 1] += " …";
         new AlertDialog.Builder(getContext()).setTitle(item.label())
                 .setItems(labels, (d, i) -> {
-                    if (sameProfile(epoch)) open(item.id(), ranges.get(i)[0]);
+                    if (sameProfile(epoch, account)) open(item.id(), ranges.get(i)[0]);
                 })
                 .setNegativeButton(android.R.string.cancel, null).show();
     }

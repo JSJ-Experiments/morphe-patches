@@ -76,13 +76,17 @@ final class ArchiveStore {
         if (db.getVersion() < 2) {
             db.beginTransaction();
             try {
-                for (String sql : TimelineSql.MIGRATE) db.execSQL(sql);
-                db.setVersion(2);
+                // Another process may have finished migrating while we waited for the writer.
+                if (db.getVersion() < 2) {
+                    for (String sql : TimelineSql.MIGRATE) db.execSQL(sql);
+                    db.setVersion(2);
+                }
                 db.setTransactionSuccessful();
             } finally {
                 db.endTransaction();
             }
         }
+        db.execSQL(TimelineSql.PENDING_INDEX);
         ensureColumn("art", "synced", "INTEGER NOT NULL DEFAULT 0");
         ensureColumn("audio_tracks", "account_id", "TEXT NOT NULL DEFAULT ''");
         ensureColumn("audio_tracks", "synced", "INTEGER NOT NULL DEFAULT 0");
@@ -183,7 +187,7 @@ final class ArchiveStore {
         Set<String> referencedVideos = new LinkedHashSet<>();
 
         try (Cursor c = db.rawQuery(
-                "SELECT video,started,from_ms,to_ms,elapsed,account_id,span_id,revision,play_id,offset_min FROM spans WHERE synced=0 ORDER BY started ASC LIMIT ?",
+                "SELECT video,started,from_ms,to_ms,elapsed,account_id,span_id,revision,play_id,offset_min FROM spans WHERE synced=0 ORDER BY seq LIMIT ?",
                 new String[]{Integer.toString(limit)})) {
             while (c.moveToNext()) {
                 String vid = c.getString(0);
@@ -426,28 +430,46 @@ final class ArchiveStore {
         return 0L;
     }
 
-    record Item(long seq, String id, String label, long started, Integer offset, long listened, byte[] thumbnail,
+    @Nullable
+    byte[] cover(String video) {
+        try (Cursor c = db.rawQuery("SELECT jpeg FROM art WHERE id=?", new String[]{video})) {
+            return c.moveToFirst() ? c.getBlob(0) : null;
+        }
+    }
+
+    record Item(long seq, String id, String label, long started, Integer offset, long listened,
                 List<long[]> ranges) {}
 
     ArrayList<Item> timeline(String account, String query, long anchor) {
         ArrayList<Item> result = new ArrayList<>();
         if (account.isEmpty()) return result;
-        String pattern = "%" + query + "%", seq = Long.toString(anchor);
-        boolean search = anchor == 0;
-        try (Cursor c = db.rawQuery(search ? TimelineSql.SEARCH : TimelineSql.AROUND, search
-                ? new String[]{account, pattern, pattern, pattern}
-                : new String[]{account, account, seq, account, seq})) {
+        String sql;
+        String[] args;
+        if (anchor != 0) {
+            String seq = Long.toString(anchor);
+            sql = TimelineSql.AROUND;
+            args = new String[]{account, account, seq, account, seq};
+        } else if (query.isEmpty()) {
+            sql = TimelineSql.RECENT;
+            args = new String[]{account};
+        } else {
+            String pattern = TimelineSql.pattern(query);
+            sql = TimelineSql.SEARCH;
+            args = new String[]{account, pattern, pattern, pattern};
+        }
+        try (Cursor c = db.rawQuery(sql, args)) {
             while (c.moveToNext()) {
                 String label = c.isNull(2) ? c.getString(1) : c.getString(2);
                 if (!c.isNull(3)) label += " — " + c.getString(3);
-                List<long[]> ranges = new ArrayList<>();
-                if (!search) {
+                List<long[]> ranges = java.util.Collections.emptyList();
+                if (anchor != 0) {
+                    ranges = new ArrayList<>();
                     try (Cursor r = db.rawQuery(TimelineSql.RANGES, new String[]{c.getString(6)})) {
                         while (r.moveToNext()) ranges.add(new long[]{r.getLong(0), r.getLong(1)});
                     }
                 }
                 result.add(new Item(c.getLong(0), c.getString(1), label, c.getLong(4),
-                        c.isNull(5) ? null : c.getInt(5), c.getLong(7), c.getBlob(8), ranges));
+                        c.isNull(5) ? null : c.getInt(5), c.getLong(7), ranges));
             }
         }
         return result;

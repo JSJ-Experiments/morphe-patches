@@ -15,9 +15,16 @@ final class PlaybackRanges {
     private String video;
     private long lastTick, lastPosition, started, from, elapsed, lastFlush;
     private boolean dirty;
+    private long skipUntil;
+
+    void skipping(long clock) {
+        // Outgoing ticks may continue while MediaSession already reports the next item.
+        skipUntil = clock + 5000;
+    }
 
     void reset() {
         playVideo = null;
+        skipUntil = lastPosition = 0;
         video = null;
         dirty = false;
     }
@@ -57,13 +64,23 @@ final class PlaybackRanges {
     // Snapshots replace the previous row for this continuous range.
     @Nullable
     Range sample(String id, long position, long clock, long wall) {
+        return sample(id, position, clock, wall, 0);
+    }
+
+    @Nullable
+    Range sample(String id, long position, long clock, long wall, long duration) {
         long dt = clock - lastTick;
         long advance = position - lastPosition;
         Range result = null;
         if (!id.equals(video) || dt <= 0 || dt > 4000 || advance < 0
                 || advance > 4 * dt + 500 || advance == 0) {
             if (dirty) result = snapshot();
-            if (!id.equals(playVideo)) {
+            // Treat a large wrap as repeat-one, not an ordinary rewind. Scale for short tracks.
+            boolean restart = advance < 0 && (clock < skipUntil && position < 3000
+                    || duration > 0 && lastPosition >= duration - Math.min(4000, duration / 3)
+                    && position <= Math.min(3000, duration / 3));
+            if (!id.equals(playVideo) || restart || dt >= 15 * 60_000L) {
+                skipUntil = 0;
                 playVideo = id;
                 play++;
             }

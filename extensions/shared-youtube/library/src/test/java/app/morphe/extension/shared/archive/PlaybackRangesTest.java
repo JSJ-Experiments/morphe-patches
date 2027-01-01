@@ -45,6 +45,26 @@ public class PlaybackRangesTest {
         assertEquals(11, emitted);
     }
 
+    @Test public void trailingTicksDoNotSplitPlayButWrapAndLongIdleDo() {
+        PlaybackRanges s = new PlaybackRanges();
+        s.sample("a", 5000, 1000, 1000);
+        assertEquals(1, s.sample("a", 6000, 2000, 2000).play());
+        s.flush(true);
+        s.skipping(2000);
+        s.sample("a", 7000, 3000, 3000);
+        assertEquals(1, s.sample("a", 8000, 4000, 4000).play());
+        s.sample("a", 1000, 5000, 5000);
+        assertEquals(2, s.sample("a", 3000, 6000, 6000).play());
+        s.sample("a", 17000, 10000, 10000, 20000);
+        s.sample("a", 1800, 11000, 11000, 20000);
+        assertEquals(3, s.sample("a", 3800, 12000, 12000).play());
+        s.flush(true);
+        s.sample("a", 3800, 1000000, 0);
+        assertEquals(4, s.sample("a", 4800, 1001000, 1000).play());
+        s.reset();
+        assertEquals(0, s.lastPosition());
+    }
+
     @Test public void batteryPolicy() {
         assertFalse(Artwork.allowed(true, false, 99, 70));
         assertTrue(Artwork.allowed(true, true, 0, 70));

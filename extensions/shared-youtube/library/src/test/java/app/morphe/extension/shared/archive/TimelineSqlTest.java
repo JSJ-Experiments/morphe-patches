@@ -24,7 +24,9 @@ public class TimelineSqlTest {
                     "elapsed INTEGER,account_id TEXT,synced INTEGER,PRIMARY KEY(video,started,from_ms))");
             s.execute("CREATE INDEX by_time ON spans(started DESC)");
             s.execute("INSERT INTO spans VALUES('old',100,0,1000,1000,'legacy',1),('old',200,0,500,500,'legacy',0)");
+            s.execute("INSERT INTO spans VALUES('orphan',300,0,1,1,NULL,NULL)");
             for (String sql : TimelineSql.MIGRATE) s.execute(sql);
+            s.execute(TimelineSql.PENDING_INDEX);
         }
     }
 
@@ -58,8 +60,18 @@ public class TimelineSqlTest {
     }
 
     @Test public void legacyRowsKeepSyncStateAndUnknownOffset() throws SQLException {
-        assertEquals(List.of("1", "0"), rows("SELECT synced FROM spans WHERE offset_min IS NULL ORDER BY seq"));
-        assertEquals(List.of("2"), rows("SELECT COUNT(DISTINCT play_id) FROM spans"));
+        assertEquals(List.of("1", "0", "0"), rows("SELECT synced FROM spans WHERE offset_min IS NULL ORDER BY seq"));
+        assertEquals(List.of("3"), rows("SELECT COUNT(DISTINCT play_id) FROM spans"));
+    }
+
+    @Test public void literalSearchAndBoundedRanges() throws SQLException {
+        for (int i = 1; i <= 20; i++) save(new PlaybackRanges.Range("x_%!", i, 0, 1, 1, 1, i, 1));
+        save(new PlaybackRanges.Range("xtra!", 21, 0, 1, 1, 2, 21, 1));
+        String p = TimelineSql.pattern("_%!");
+        assertEquals(List.of("4"), rows(TimelineSql.SEARCH, "me", p, p, p));
+        assertEquals(List.of("24", "4"), rows(TimelineSql.RECENT, "me"));
+        assertEquals(13, rows(TimelineSql.RANGES, "1").size());
+        assertEquals(List.of("0"), rows("SELECT synced FROM spans WHERE account_id=''"));
     }
 
     @Test public void rediscoverAfterSeekRetryAndClockRollback() throws SQLException {
@@ -84,7 +96,7 @@ public class TimelineSqlTest {
 
         String anchor = rows(TimelineSql.SEARCH, "me", "%C%", "%C%", "%C%").get(0);
         var window = rows(TimelineSql.AROUND, "me", "me", anchor, "me", anchor);
-        assertEquals(List.of("3", "4", "6", "7"), window);
+        assertEquals(List.of("4", "5", "7", "8"), window);
         assertEquals(List.of("0", "90000"), rows(TimelineSql.RANGES, "2"));
     }
 

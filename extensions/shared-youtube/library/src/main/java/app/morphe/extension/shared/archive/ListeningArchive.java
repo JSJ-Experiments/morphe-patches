@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.Application;
 import android.content.ComponentCallbacks2;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.media.MediaMetadata;
 import android.media.session.PlaybackState;
@@ -49,6 +50,14 @@ public final class ListeningArchive {
             new ArrayBlockingQueue<>(128));
     private static ArchiveStore store;
     private static Object epoch;
+    // SharedPreferences holds listeners weakly. A primary-account switch need not change pageId.
+    private static final SharedPreferences.OnSharedPreferenceChangeListener accountListener = (prefs, key) -> {
+        if (key == null || APP_PREFERENCES_ACCOUNT_NAME_KEY.equals(key)) {
+            synchronized (ListeningArchive.class) {
+                epoch = null; // recording() flushes with the old owner before reading the new one.
+            }
+        }
+    };
     private static String cachedAccountId = "";
     private static String current = "", title = "", artist = "";
     private static long duration;
@@ -217,6 +226,8 @@ public final class ListeningArchive {
             if (!(appCtx instanceof Application app)) {
                 return;
             }
+            app.getSharedPreferences(APP_PREFERENCES_NAME, Context.MODE_PRIVATE)
+                    .registerOnSharedPreferenceChangeListener(accountListener);
             app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
                 @Override
                 public void onActivityCreated(@NonNull Activity a, @Nullable Bundle b) {}
@@ -311,7 +322,6 @@ public final class ListeningArchive {
         // Event-driven flush: track changed in MediaSession metadata.
         if (BaseVideoInformation.isVideoId(resolvedId) && !current.isEmpty() && !resolvedId.equals(current)) {
             flushLocked(true, false);
-            ranges.reset();
         }
         metadata = new Metadata(resolvedId,
                 text(data.getString(MediaMetadata.METADATA_KEY_TITLE)),
@@ -340,7 +350,7 @@ public final class ListeningArchive {
                  PlaybackState.STATE_SKIPPING_TO_PREVIOUS,
                  PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM -> {
                 flushLocked(true, false);
-                ranges.reset();
+                ranges.skipping(SystemClock.elapsedRealtime());
             }
             case PlaybackState.STATE_FAST_FORWARDING,
                  PlaybackState.STATE_REWINDING -> flushLocked(true, false);
@@ -386,13 +396,8 @@ public final class ListeningArchive {
             return;
         }
         long now = SystemClock.elapsedRealtime();
-        // Repeat-one may wrap without a MediaSession skip. Ordinary backwards seeks stay in the play.
-        if (video.equals(current) && duration > 5000 && ranges.lastPosition() >= duration - 1500
-                && position < 1000) {
-            flushLocked(true, false);
-            ranges.reset();
-        }
-        PlaybackRanges.Range range = ranges.sample(video, position, now, System.currentTimeMillis());
+        PlaybackRanges.Range range = ranges.sample(video, position, now, System.currentTimeMillis(),
+                length > 0 ? length : video.equals(current) ? duration : 0);
         if (range != null && !video.equals(range.video())) persist(range, cachedAccountId);
         if (!video.equals(current)) {
             current = video;
