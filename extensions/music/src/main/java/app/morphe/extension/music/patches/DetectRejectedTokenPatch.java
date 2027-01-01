@@ -20,6 +20,7 @@ import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.patches.MediaHttpRequest;
 import app.morphe.extension.shared.spoof.MicroGStreamSpoofingPatch;
 import app.morphe.extension.shared.spoof.SabrStallDetector;
+import app.morphe.extension.shared.spoof.SpoofVideoStreamsPatch;
 
 /**
  * YouTube Music shows no error if YouTube rejects the token. It keeps loading after the first minute of a song.
@@ -66,7 +67,9 @@ public final class DetectRejectedTokenPatch {
      */
     public static void onMediaRequest(MediaHttpRequest request, Object callbacks) {
         try {
-            if (MicroGStreamSpoofingPatch.useMicroGSpoofing()) {
+            if (MicroGStreamSpoofingPatch.useMicroGSpoofing()
+                    || (MicroGStreamSpoofingPatch.useYouTubePoTokenBehavior()
+                    && !SpoofVideoStreamsPatch.isSpoofingEnabled())) {
                 stallDetector.onRequest(callbacks);
             }
         } catch (Exception ex) {

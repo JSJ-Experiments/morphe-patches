@@ -68,11 +68,112 @@ public final class SabrRequestBody {
     }
 
     /**
+     * The client of the media requests for an Android client, including device and OS fields
+     * matching the YouTube Android app.
+     */
+    static byte[] buildAndroidClientInfo(ClientType client, Locale locale) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        CodedOutputStream output = CodedOutputStream.newInstance(bytes);
+        if (client.deviceMake != null && !client.deviceMake.isEmpty()) {
+            output.writeString(CLIENT_INFO_DEVICE_MAKE_FIELD, client.deviceMake);
+        }
+        if (client.deviceModel != null && !client.deviceModel.isEmpty()) {
+            output.writeString(CLIENT_INFO_DEVICE_MODEL_FIELD, client.deviceModel);
+        }
+        output.writeInt32(CLIENT_INFO_CLIENT_NAME_FIELD, client.id);
+        output.writeString(CLIENT_INFO_CLIENT_VERSION_FIELD, client.getClientVersion());
+        String osName = client.getOsName();
+        if (osName != null && !osName.isEmpty()) {
+            output.writeString(CLIENT_INFO_OS_NAME_FIELD, osName);
+        }
+        if (client.osVersion != null && !client.osVersion.isEmpty()) {
+            output.writeString(CLIENT_INFO_OS_VERSION_FIELD, client.osVersion);
+        }
+        String language = locale.getLanguage();
+        if (!language.isEmpty()) {
+            output.writeString(CLIENT_INFO_HL_FIELD, language);
+        }
+        String country = locale.getCountry();
+        if (!country.isEmpty()) {
+            output.writeString(CLIENT_INFO_GL_FIELD, country);
+        }
+        output.flush();
+        return bytes.toByteArray();
+    }
+
+    /**
      * Replaces the client of the request, and removes the PoToken of the app.
      * The other fields are kept as they are.
      */
     static byte[] replaceClientInfo(byte[] body, byte[] clientInfo) throws IOException {
         return replaceClientInfo(body, clientInfo, null, null, null);
+    }
+
+    /**
+     * Replaces the client of the request while keeping any valid PoToken already in the request,
+     * or injecting {@code fallbackPoToken} if the request has no valid PoToken.
+     */
+    static byte[] replaceClientInfoKeepingPoToken(byte[] body, byte[] clientInfo,
+                                                  @Nullable byte[] fallbackPoToken) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(body.length + clientInfo.length);
+        CodedOutputStream output = CodedOutputStream.newInstance(bytes);
+        CodedInputStream input = CodedInputStream.newInstance(body);
+        while (true) {
+            final int start = input.getTotalBytesRead();
+            final int tag = input.readTag();
+            if (tag == 0) {
+                break;
+            }
+            if (isMessageField(tag, REQUEST_STREAMER_CONTEXT_FIELD)) {
+                output.writeByteArray(REQUEST_STREAMER_CONTEXT_FIELD,
+                        replaceStreamerContextClientKeepingPoToken(input.readByteArray(), clientInfo, fallbackPoToken));
+            } else {
+                copyField(body, start, input, tag, output);
+            }
+        }
+        output.flush();
+        return bytes.toByteArray();
+    }
+
+    /**
+     * Ensures {@code streamerContext.poToken} contains a valid PoToken without changing {@code clientInfo}.
+     *
+     * @return The rewritten body if a valid token was injected, or {@code null} if the body already had one
+     *         or had no {@code streamerContext}.
+     */
+    @Nullable
+    static byte[] ensurePoToken(byte[] body, byte[] fallbackPoToken) throws IOException {
+        if (!MicroGStreamSpoofingPatch.isToken(fallbackPoToken)) {
+            return null;
+        }
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(body.length + fallbackPoToken.length + 16);
+        CodedOutputStream output = CodedOutputStream.newInstance(bytes);
+        CodedInputStream input = CodedInputStream.newInstance(body);
+        boolean modified = false;
+        while (true) {
+            final int start = input.getTotalBytesRead();
+            final int tag = input.readTag();
+            if (tag == 0) {
+                break;
+            }
+            if (isMessageField(tag, REQUEST_STREAMER_CONTEXT_FIELD)) {
+                byte[] context = input.readByteArray();
+                byte[] updated = ensureStreamerContextPoToken(context, fallbackPoToken);
+                if (updated != null) {
+                    output.writeByteArray(REQUEST_STREAMER_CONTEXT_FIELD, updated);
+                    modified = true;
+                } else {
+                    output.writeByteArray(REQUEST_STREAMER_CONTEXT_FIELD, context);
+                }
+            } else {
+                copyField(body, start, input, tag, output);
+            }
+        }
+        if (!modified) {
+            return null;
+        }
+        output.flush();
+        return bytes.toByteArray();
     }
 
     /**
@@ -151,6 +252,82 @@ public final class SabrRequestBody {
                 output.writeInt32(SabrContexts.STREAMER_CONTEXT_UNSENT_SABR_CONTEXTS_FIELD, type);
             }
         }
+        output.flush();
+        return bytes.toByteArray();
+    }
+
+    private static byte[] replaceStreamerContextClientKeepingPoToken(byte[] streamerContext, byte[] clientInfo,
+                                                                     @Nullable byte[] fallbackPoToken) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(streamerContext.length + clientInfo.length);
+        CodedOutputStream output = CodedOutputStream.newInstance(bytes);
+        CodedInputStream input = CodedInputStream.newInstance(streamerContext);
+        boolean clientInfoWritten = false;
+        boolean validPoTokenWritten = false;
+        while (true) {
+            final int start = input.getTotalBytesRead();
+            final int tag = input.readTag();
+            if (tag == 0) {
+                break;
+            }
+            final int field = WireFormat.getTagFieldNumber(tag);
+            if (field == STREAMER_CONTEXT_CLIENT_INFO_FIELD) {
+                input.skipField(tag);
+                if (!clientInfoWritten) {
+                    output.writeByteArray(STREAMER_CONTEXT_CLIENT_INFO_FIELD, clientInfo);
+                    clientInfoWritten = true;
+                }
+            } else if (field == STREAMER_CONTEXT_PO_TOKEN_FIELD
+                    && WireFormat.getTagWireType(tag) == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                byte[] existingToken = input.readByteArray();
+                if (MicroGStreamSpoofingPatch.isToken(existingToken)) {
+                    output.writeByteArray(STREAMER_CONTEXT_PO_TOKEN_FIELD, existingToken);
+                    validPoTokenWritten = true;
+                } else if (!MicroGStreamSpoofingPatch.isToken(fallbackPoToken)) {
+                    output.writeByteArray(STREAMER_CONTEXT_PO_TOKEN_FIELD, existingToken);
+                }
+            } else {
+                copyField(streamerContext, start, input, tag, output);
+            }
+        }
+        if (!clientInfoWritten) {
+            output.writeByteArray(STREAMER_CONTEXT_CLIENT_INFO_FIELD, clientInfo);
+        }
+        if (!validPoTokenWritten && MicroGStreamSpoofingPatch.isToken(fallbackPoToken)) {
+            output.writeByteArray(STREAMER_CONTEXT_PO_TOKEN_FIELD, fallbackPoToken);
+        }
+        output.flush();
+        return bytes.toByteArray();
+    }
+
+    @Nullable
+    private static byte[] ensureStreamerContextPoToken(byte[] streamerContext, byte[] fallbackPoToken) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(streamerContext.length + fallbackPoToken.length + 16);
+        CodedOutputStream output = CodedOutputStream.newInstance(bytes);
+        CodedInputStream input = CodedInputStream.newInstance(streamerContext);
+        boolean validPoTokenFound = false;
+        while (true) {
+            final int start = input.getTotalBytesRead();
+            final int tag = input.readTag();
+            if (tag == 0) {
+                break;
+            }
+            final int field = WireFormat.getTagFieldNumber(tag);
+            if (field == STREAMER_CONTEXT_PO_TOKEN_FIELD
+                    && WireFormat.getTagWireType(tag) == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                byte[] existingToken = input.readByteArray();
+                if (MicroGStreamSpoofingPatch.isToken(existingToken)) {
+                    validPoTokenFound = true;
+                    break;
+                }
+                // Drop placeholder token so fallbackPoToken replaces it below.
+            } else {
+                copyField(streamerContext, start, input, tag, output);
+            }
+        }
+        if (validPoTokenFound) {
+            return null;
+        }
+        output.writeByteArray(STREAMER_CONTEXT_PO_TOKEN_FIELD, fallbackPoToken);
         output.flush();
         return bytes.toByteArray();
     }

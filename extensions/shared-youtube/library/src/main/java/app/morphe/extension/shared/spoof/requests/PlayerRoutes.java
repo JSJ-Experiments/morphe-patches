@@ -93,7 +93,7 @@ public final class PlayerRoutes {
             if (web) {
                 client.put("userAgent", clientType.getUserAgent());
             } else {
-                client.put("osName", clientType.osName);
+                client.put("osName", clientType.getOsName());
                 client.put("osVersion", clientType.osVersion);
             }
 

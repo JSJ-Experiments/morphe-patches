@@ -64,7 +64,8 @@ public final class ReloadSongWithoutTokenPatch {
                 isReloadedSongStarted = true;
                 return;
             }
-            if (!MicroGStreamSpoofingPatch.useMicroGSpoofing()) {
+            if (!MicroGStreamSpoofingPatch.useMicroGSpoofing()
+                    && !MicroGStreamSpoofingPatch.useYouTubePoTokenBehavior()) {
                 return;
             }
             synchronized (songsWithoutToken) {

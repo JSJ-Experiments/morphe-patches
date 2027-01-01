@@ -225,7 +225,7 @@ public class MicroGStreamSpoofingPatch {
      * The app does not wait long enough for its first token.
      */
     public static int overrideTokenTimeout(int timeoutMilliseconds) {
-        return useMicroGSpoofing()
+        return (useMicroGSpoofing() || useYouTubePoTokenBehavior())
                 ? Math.max(timeoutMilliseconds, TOKEN_TIMEOUT_MILLISECONDS)
                 : timeoutMilliseconds;
     }
@@ -243,6 +243,22 @@ public class MicroGStreamSpoofingPatch {
 
     public static boolean useMicroGSpoofing() {
         return SharedYouTubeSettings.MICROG_STREAM_SPOOFING.get() != MicroGStreamSpoofing.DISABLED;
+    }
+
+    /**
+     * @return If YouTube Music should align PoToken wait/reload, SABR token injection, and Android Automotive
+     *         OS name behavior with the YouTube app (useful with external PoToken providers or {@code ANDROID_SABR}).
+     */
+    public static boolean useYouTubePoTokenBehavior() {
+        return IS_YOUTUBE_MUSIC && SharedYouTubeSettings.SPOOF_VIDEO_STREAMS_YOUTUBE_BEHAVIOR.get();
+    }
+
+    /**
+     * @return The last valid PoToken received by the app, or null if none was received yet.
+     */
+    @Nullable
+    public static byte[] getCurrentToken() {
+        return currentToken;
     }
 
     public static boolean isToken(@Nullable byte[] token) {

@@ -62,6 +62,7 @@ val spoofVideoStreamsPatch = spoofVideoStreamsPatch(
                 sorting = PreferenceScreenPreference.Sorting.UNSORTED,
                 preferences = setOf(
                     noTitleUnsortedPreferenceCategory(microGStreamSpoofingPreferences),
+                    SwitchPreference("morphe_spoof_video_streams_youtube_behavior", summary = true),
                     SwitchPreference(
                         key = "morphe_spoof_video_streams",
                         titleKey = "morphe_spoof_video_streams_screen_title",

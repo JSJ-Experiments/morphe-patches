@@ -278,6 +278,31 @@ public enum ClientType {
             "Android"
     ),
     /**
+     * YouTube Android client using SABR streams and the app's MicroG / external PoToken.
+     * Intended for YouTube Music to mimic the native YouTube Android app profile.
+     */
+    ANDROID_SABR(
+            3,
+            "ANDROID",
+            "com.google.android.youtube",
+            Build.MANUFACTURER,
+            Build.MODEL,
+            "Android",
+            Build.VERSION.RELEASE,
+            String.valueOf(Build.VERSION.SDK_INT),
+            Build.ID,
+            "21.35.448",
+            null,
+            true,
+            false,
+            true,
+            false,
+            false,
+            true,
+            true,
+            "Android (YouTube)"
+    ),
+    /**
      * Video not playable: None.
      * AV1 codec available.
      */
@@ -758,6 +783,18 @@ public enum ClientType {
      */
     public boolean isWebClient() {
         return this == MWEB || this == WEB;
+    }
+
+    /**
+     * The OS name of the client.
+     * For {@code ANDROID_SABR}, matches YouTube's Hide Ads behavior ({@code "Android Automotive"})
+     * when YouTube PoToken &amp; playback behavior is enabled.
+     */
+    public String getOsName() {
+        if (this == ANDROID_SABR && MicroGStreamSpoofingPatch.useYouTubePoTokenBehavior()) {
+            return "Android Automotive";
+        }
+        return osName;
     }
 
     /**

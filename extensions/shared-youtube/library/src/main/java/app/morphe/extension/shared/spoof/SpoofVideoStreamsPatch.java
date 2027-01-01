@@ -22,6 +22,7 @@ import android.os.SystemClock;
 
 import androidx.annotation.Nullable;
 
+import com.google.android.libraries.youtube.media.interfaces.HttpHeader;
 import com.google.protobuf.MessageLite;
 
 import java.io.IOException;
@@ -700,7 +701,8 @@ public class SpoofVideoStreamsPatch {
      * @return The request to start.
      */
     public static MediaHttpRequest onMediaRequest(MediaHttpRequest request, Object callbacks) {
-        if (!SPOOF_VIDEO_STREAMS) {
+        final boolean youtubePoTokenBehavior = MicroGStreamSpoofingPatch.useYouTubePoTokenBehavior();
+        if (!SPOOF_VIDEO_STREAMS && !youtubePoTokenBehavior) {
             return request;
         }
         try {
@@ -713,14 +715,37 @@ public class SpoofVideoStreamsPatch {
                 return request;
             }
 
+            if (!SPOOF_VIDEO_STREAMS) {
+                byte[] body = request.patch_getBody();
+                byte[] fallbackToken = MicroGStreamSpoofingPatch.getCurrentToken();
+                if (body != null && MicroGStreamSpoofingPatch.isToken(fallbackToken)) {
+                    byte[] message = null;
+                    try {
+                        final boolean compressed = StreamUtils.isGzip(body);
+                        message = StreamUtils.decompressIfGzip(body);
+                        byte[] newMessage = SabrRequestBody.ensurePoToken(message, fallbackToken);
+                        if (newMessage != null) {
+                            return request.patch_withBodyAndHeaders(
+                                    compressed ? StreamUtils.compressGzip(newMessage) : newMessage,
+                                    request.patch_getHeaders());
+                        }
+                    } catch (IOException ex) {
+                        logUnreadableBody(uri.getQueryParameter("c"), request, body, message, ex);
+                    }
+                }
+                return request;
+            }
+
             SabrReadaheadLimit.onRequest(callbacks);
             String urlClient = uri.getQueryParameter("c");
             MediaHttpRequest requestToStart = request;
             byte[] body = request.patch_getBody();
             // Only the bodies of these clients are rewritten, so only they are read.
+            final boolean isAndroidYouTubeInMusic = IS_YOUTUBE_MUSIC && ClientType.ANDROID_SABR.clientName.equals(urlClient);
             final boolean clientIsReplaced = ClientType.TV_SABR.clientName.equals(urlClient)
                     || ClientType.MWEB.clientName.equals(urlClient)
-                    || ClientType.WEB.clientName.equals(urlClient);
+                    || ClientType.WEB.clientName.equals(urlClient)
+                    || isAndroidYouTubeInMusic;
             if (body != null && clientIsReplaced) {
                 byte[] message = null;
                 try {
@@ -735,6 +760,13 @@ public class SpoofVideoStreamsPatch {
                         requestToStart = request.patch_withBodyAndHeaders(
                                 compressed ? StreamUtils.compressGzip(newMessage) : newMessage,
                                 request.patch_getHeaders());
+                    } else if (isAndroidYouTubeInMusic) {
+                        byte[] clientInfo = SabrRequestBody.buildAndroidClientInfo(ClientType.ANDROID_SABR, getLocaleOverride());
+                        byte[] newMessage = SabrRequestBody.replaceClientInfoKeepingPoToken(
+                                message, clientInfo, MicroGStreamSpoofingPatch.getCurrentToken());
+                        requestToStart = request.patch_withBodyAndHeaders(
+                                compressed ? StreamUtils.compressGzip(newMessage) : newMessage,
+                                replaceUserAgentHeader(request, ClientType.ANDROID_SABR.getUserAgent()));
                     } else {
                         requestToStart = WebsiteStream.onMediaRequest(request, uri, message, compressed,
                                 callbacks, getLocaleOverride());
@@ -753,6 +785,20 @@ public class SpoofVideoStreamsPatch {
             Logger.printException(() -> "onMediaRequest failure", ex);
             return request;
         }
+    }
+
+    private static ArrayList<HttpHeader> replaceUserAgentHeader(MediaHttpRequest request, String userAgent) {
+        ArrayList<HttpHeader> headers = new ArrayList<>();
+        ArrayList<HttpHeader> appHeaders = request.patch_getHeaders();
+        if (appHeaders != null) {
+            for (HttpHeader header : appHeaders) {
+                if (!"User-Agent".equalsIgnoreCase(((MediaHttpHeader) header).patch_getName())) {
+                    headers.add(header);
+                }
+            }
+        }
+        headers.add(new HttpHeader("User-Agent", userAgent));
+        return headers;
     }
 
     /**
