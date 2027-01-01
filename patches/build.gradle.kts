@@ -27,10 +27,10 @@ group = "app.morphe"
 patches {
     about {
         // Pull request builds pass -PpatchesName to tell test builds apart from releases.
-        name = providers.gradleProperty("patchesName").getOrElse("Morphe Patches")
+        name = providers.gradleProperty("patchesName").getOrElse("JSJ Experimental Patches")
         description = "Patches for Morphe"
-        source = "git@github.com:MorpheApp/morphe-patches.git"
-        author = "MorpheApp"
+        source = "git@github.com:JSJ-Experiments/morphe-patches.git"
+        author = "JSJ-Experiments (based on MorpheApp)"
         contact = "na"
         website = "https://morphe.software"
         license = "GNU General Public License v3.0, with additional GPL section 7 requirements"

@@ -1,3 +1,5 @@
+> **Unofficial JSJ-Experiments fork.** See [AGENTS.md](AGENTS.md) for build and test commands. Release links below refer to upstream, not this fork.
+
 <div align="center"> 
 <picture>
     <source

@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - dev
+      - main
   pull_request:
     branches:
-      - dev
+      - main
 
 jobs:
   release:
@@ -16,7 +16,7 @@ jobs:
       contents: read
       # settings.gradle.kts reads GitHub Packages with this token.
       packages: read
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -30,7 +30,7 @@ jobs:
           java-version: '21'
 
       - name: Cache Gradle
-        uses: burrunan/gradle-cache-action@v3
+        uses: gradle/actions/setup-gradle@v4
         
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew
@@ -54,7 +54,7 @@ jobs:
       # buildAndroid adds DEX to the jar in place. A later JVM task can recreate
       # that same archive without DEX, so Android packaging must run last.
       - name: Build Android bundle
-        run: ./gradlew :patches:buildAndroid -PpatchesName="Morphe Test Build" --no-daemon
+        run: ./gradlew :patches:buildAndroid -PpatchesName="JSJ Test Build" --no-daemon
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
