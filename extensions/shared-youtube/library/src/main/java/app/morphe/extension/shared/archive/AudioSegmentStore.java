@@ -47,6 +47,7 @@ public final class AudioSegmentStore {
     private static final byte TYPE_INIT_SEG = 1;
     private static final byte TYPE_MEDIA_SEG = 2;
     private static final byte TYPE_BYTE_RANGE = 3;
+    private static final byte FLAG_SUPERSEDES = 1;
 
     private static final String FILE_SUFFIX = ".aseg";
     private static final int STREAM_COPY_BUFFER = 32 * 1024;
@@ -129,7 +130,7 @@ public final class AudioSegmentStore {
             return byteRanges.getOrDefault(0L, 0L);
         }
 
-        final Set<Long> seenSequences = new HashSet<>();
+        final Map<Long, SegmentRecordRef> seenSequences = new HashMap<>();
         final Set<Long> seenStartRanges = new HashSet<>();
         final Set<Long> seenStartMs = new HashSet<>();
         // Merged half-open intervals [start, end) for plain HTTP byte-range deduplication.
@@ -268,6 +269,7 @@ public final class AudioSegmentStore {
 
         setDuration(track, duration);
 
+        SegmentRecordRef previous = null;
         if (seg.isInitSeg()) {
             if (DrmDetector.isEncryptedInitSegment(seg.data(), 0, seg.length(), container)) {
                 rejectDrmTrack(track);
@@ -278,7 +280,9 @@ public final class AudioSegmentStore {
                 return WriteOutcome.DUPLICATE;
             }
         } else {
-            if (isDuplicateMediaSegment(track, seg.sequenceNumber(), seg.startRange(), seg.startMs())) {
+            if (seg.sequenceNumber() >= 0) previous = track.seenSequences.get(seg.sequenceNumber());
+            if (previous != null ? !verifiedUpgrade(track, previous, seg)
+                    : seg.sequenceNumber() < 0 && isDuplicateUnsequenced(track, seg.startRange(), seg.startMs())) {
                 touch(track);
                 return WriteOutcome.DUPLICATE;
             }
@@ -292,17 +296,18 @@ public final class AudioSegmentStore {
 
         byte type = seg.isInitSeg() ? TYPE_INIT_SEG : TYPE_MEDIA_SEG;
         appendRecord(track, type, seg.sequenceNumber(), seg.startRange(), seg.startMs(), seg.durationMs(),
-                seg.data(), 0, seg.length());
+                seg.data(), 0, seg.length(), previous != null);
 
-        track.mediaBytes += seg.length();
+        track.mediaBytes += seg.length() - (previous == null ? 0 : previous.payloadLength);
         if (!seg.isInitSeg() && seg.startMs() >= 0 && seg.durationMs() > 0) {
             addInterval(track.mediaTimes, seg.startMs(), seg.startMs() + seg.durationMs());
         }
         if (seg.isInitSeg()) {
             track.hasMediaInitSeg = true;
         } else {
-            recordSeenMediaKeys(track, seg.sequenceNumber(), seg.startRange(), seg.startMs());
-            track.segmentCount++;
+            recordSeenMediaKeys(track, new SegmentRecordRef(type, seg.sequenceNumber(), seg.startRange(),
+                    seg.startMs(), seg.durationMs(), track.fileBytes - seg.length(), seg.length()));
+            if (previous == null) track.segmentCount++;
         }
 
         enforceQuotaLocked(maxQuotaBytes, key);
@@ -370,7 +375,7 @@ public final class AudioSegmentStore {
             long s = slice[0];
             int sliceLen = (int) (slice[1] - s);
             int sliceOff = offset + (int) (s - rangeStart);
-            appendRecord(track, TYPE_BYTE_RANGE, -1, s, -1, totalContentLength, data, sliceOff, sliceLen);
+            appendRecord(track, TYPE_BYTE_RANGE, -1, s, -1, totalContentLength, data, sliceOff, sliceLen, false);
             addInterval(track.byteRanges, s, slice[1]);
             track.segmentCount++;
             if (s == 0) {
@@ -425,8 +430,9 @@ public final class AudioSegmentStore {
                     continue;
                 }
                 synchronized (this) {
-                    if (tracks.get(t.key) != t || t.indexLoaded) continue;
-                    if (read.validEndOffset != t.fileBytes) {
+                    if (tracks.get(t.key) != t) continue;
+                    if (t.indexLoaded) candidate = toSummary(t);
+                    else if (read.validEndOffset != t.fileBytes) {
                         ensureIndexLoadedQuiet(t);
                         candidate = toSummary(t);
                     } else {
@@ -568,6 +574,14 @@ public final class AudioSegmentStore {
         }
         try (file) {
             ReadResult read = readRecords(path, true);
+            if (read.validEndOffset < sent.fileBytes()) {
+                synchronized (this) {
+                    TrackState current = tracks.get(sent.storageKey());
+                    if (current != null && !current.indexLoaded && current.identity == sent.identity()
+                            && current.fileBytes == sent.fileBytes()) ensureIndexLoaded(current);
+                }
+                return false; // New snapshot required after recovering a corrupt tail.
+            }
             if (read.validEndOffset != sent.fileBytes() || read.records.isEmpty() || read.records.size() > 8192) return false;
             synchronized (this) {
                 TrackState track = tracks.get(sent.storageKey());
@@ -645,6 +659,7 @@ public final class AudioSegmentStore {
         if (track == null || !track.file.isFile() || track.file.length() <= FILE_HEADER_BYTES) {
             return false;
         }
+        if (!track.indexLoaded) ensureIndexLoaded(track);
         AssemblyPlan plan = buildAssemblyPlan(track);
         if (plan == null) {
             return false;
@@ -685,9 +700,12 @@ public final class AudioSegmentStore {
             spans.add(new CopySpan(initSeg.payloadOffset, initSeg.payloadLength));
             Set<Long> emittedSeq = new HashSet<>();
             Set<Long> emittedRange = new HashSet<>();
+            Set<Long> emittedTimes = new HashSet<>();
             for (SegmentRecordRef seg : mediaSegs) {
                 if (seg.sequenceNumber >= 0 && !emittedSeq.add(seg.sequenceNumber)) continue;
                 if (seg.sequenceNumber < 0 && seg.startRange >= 0 && !emittedRange.add(seg.startRange)) continue;
+                if (seg.sequenceNumber < 0 && seg.startRange < 0 && seg.startMs >= 0
+                        && !emittedTimes.add(seg.startMs)) continue;
                 spans.add(new CopySpan(seg.payloadOffset, seg.payloadLength));
             }
         } else if (!byteRangeSegs.isEmpty()) {
@@ -789,7 +807,7 @@ public final class AudioSegmentStore {
     };
 
     private void appendRecord(TrackState track, byte type, long seq, long startRange, long startMs, long durationMs,
-                              byte[] data, int offset, int length) throws IOException {
+                              byte[] data, int offset, int length, boolean supersedes) throws IOException {
         if (!rootDir.exists()) {
             //noinspection ResultOfMethodCallIgnored
             rootDir.mkdirs();
@@ -810,7 +828,7 @@ public final class AudioSegmentStore {
             putInt(headerWriteBuf, hdrPos, track.expectedDuration == null ? 0 : track.expectedDuration.intValue()); hdrPos += 4;
         }
         headerWriteBuf[hdrPos++] = type;
-        headerWriteBuf[hdrPos++] = 0;
+        headerWriteBuf[hdrPos++] = supersedes ? FLAG_SUPERSEDES : 0;
         putLong(headerWriteBuf, hdrPos, seq); hdrPos += 8;
         putLong(headerWriteBuf, hdrPos, startRange); hdrPos += 8;
         putLong(headerWriteBuf, hdrPos, startMs); hdrPos += 8;
@@ -877,7 +895,7 @@ public final class AudioSegmentStore {
             } else if (r.type == TYPE_MEDIA_SEG) {
                 track.mediaBytes += r.payloadLength;
                 if (r.startMs >= 0 && r.durationMs > 0) addInterval(track.mediaTimes, r.startMs, r.startMs + r.durationMs);
-                recordSeenMediaKeys(track, r.sequenceNumber, r.startRange, r.startMs);
+                recordSeenMediaKeys(track, r);
                 track.segmentCount++;
             } else if (r.type == TYPE_BYTE_RANGE) {
                 if (r.durationMs > 0) track.expectedTotalBytes = r.durationMs;
@@ -938,7 +956,7 @@ public final class AudioSegmentStore {
             CRC32 crc = new CRC32();
             while (offset + RECORD_HEADER_BYTES <= fileLen) {
                 byte type = in.readByte();
-                in.readByte(); // flags
+                byte flags = in.readByte();
                 long seq = in.readLong();
                 long startRange = in.readLong();
                 long startMs = in.readLong();
@@ -972,6 +990,12 @@ public final class AudioSegmentStore {
 
                 if (verify && (int) crc.getValue() != expectedCrc) {
                     break; // Corrupted trailing record.
+                }
+                // Apply only after checking the replacement's CRC. A torn append leaves
+                // the original readable. Only the rare repair path scans earlier records.
+                if ((flags & FLAG_SUPERSEDES) != 0 && type == TYPE_MEDIA_SEG && seq >= 0) {
+                    records.removeIf(old -> old.type == TYPE_MEDIA_SEG && old.sequenceNumber == seq
+                            && old.payloadLength < payloadLen);
                 }
                 records.add(new SegmentRecordRef(type, seq, startRange, startMs, durationMs, payloadStart, payloadLen));
                 validEnd = offset;
@@ -1053,10 +1077,41 @@ public final class AudioSegmentStore {
         );
     }
 
-    private static boolean isDuplicateMediaSegment(TrackState track, long seq, long startRange, long startMs) {
-        if (seq >= 0) {
-            return track.seenSequences.contains(seq);
+    // A resumed first cluster sometimes has the original sequence and offset but
+    // only a suffix of its bytes. Require a finite, intact WebM Cluster plus exact
+    // prefix/suffix agreement before replacing that fragment on the staging worker.
+    private static boolean verifiedUpgrade(TrackState track, SegmentRecordRef old,
+                                            UmpAudioTap.CapturedSegment seg) throws IOException {
+        byte[] data = seg.data();
+        if (!AudioItags.CONTAINER_WEBM.equals(track.container) || old.payloadLength >= seg.length()
+                || seg.length() < 6 || data[0] != 0x1f || data[1] != 0x43
+                || data[2] != (byte) 0xb6 || data[3] != 0x75) return false;
+        int first = data[4] & 255;
+        int width = Integer.numberOfLeadingZeros(first) - 23;
+        if (width > 8 || 4 + width >= seg.length()) return false;
+        long length = first & (255 >>> width);
+        for (int i = 1; i < width; i++) length = (length << 8) | (data[4 + i] & 255);
+        if (length == (1L << (7 * width)) - 1 || length != seg.length() - 4 - width) return false;
+        boolean prefix = old.startRange < 0 || seg.startRange() < 0 || old.startRange == seg.startRange();
+        boolean suffix = prefix || old.startRange == seg.startRange() + (seg.length() - old.payloadLength);
+        if (!prefix && !suffix) return false;
+        byte[] buffer = new byte[Math.min(old.payloadLength, STREAM_COPY_BUFFER)];
+        try (RandomAccessFile file = new RandomAccessFile(track.file, "r")) {
+            file.seek(old.payloadOffset);
+            for (int pos = 0; pos < old.payloadLength;) {
+                int count = Math.min(buffer.length, old.payloadLength - pos);
+                file.readFully(buffer, 0, count);
+                for (int i = 0; i < count; i++, pos++) {
+                    prefix &= buffer[i] == data[pos];
+                    suffix &= buffer[i] == data[seg.length() - old.payloadLength + pos];
+                    if (!prefix && !suffix) return false;
+                }
+            }
         }
+        return true;
+    }
+
+    private static boolean isDuplicateUnsequenced(TrackState track, long startRange, long startMs) {
         if (startRange >= 0) {
             return track.seenStartRanges.contains(startRange);
         }
@@ -1066,10 +1121,10 @@ public final class AudioSegmentStore {
         return false;
     }
 
-    private static void recordSeenMediaKeys(TrackState track, long seq, long startRange, long startMs) {
-        if (seq >= 0) track.seenSequences.add(seq);
-        if (startRange >= 0) track.seenStartRanges.add(startRange);
-        if (startMs >= 0) track.seenStartMs.add(startMs);
+    private static void recordSeenMediaKeys(TrackState track, SegmentRecordRef record) {
+        if (record.sequenceNumber >= 0) track.seenSequences.put(record.sequenceNumber, record);
+        if (record.startRange >= 0) track.seenStartRanges.add(record.startRange);
+        if (record.startMs >= 0) track.seenStartMs.add(record.startMs);
     }
 
     private static List<long[]> computeUncoveredSlices(TreeMap<Long, Long> existing, long start, long end) {

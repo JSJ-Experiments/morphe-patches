@@ -104,6 +104,7 @@ final class UmpAudioTap {
         byte[] buffer;
         int length;
         boolean aborted;
+        long touched;
 
         ActiveSegment(String videoId, int itag, String container, String xtags, boolean isInitSeg,
                       long sequenceNumber, long startRange, long startMs, long durationMs,
@@ -139,6 +140,8 @@ final class UmpAudioTap {
     private static final class Observation {
         long id, expected, seen, duration;
     }
+    private long tick;
+    private int nextObservation;
     private Observation[] observations;
     private Observation currentObservation;
 
@@ -163,6 +166,11 @@ final class UmpAudioTap {
             o.duration = duration;
             return;
         }
+        Observation oldest = observations[nextObservation++ & (MAX_ACTIVE_SLOTS - 1)];
+        oldest.id = id;
+        oldest.expected = expected;
+        oldest.seen = 0;
+        oldest.duration = duration;
     }
 
     private final Filter filter;
@@ -332,10 +340,8 @@ final class UmpAudioTap {
      * Flushes any complete in-flight segments and resets all parser and buffer state.
      */
     synchronized void reset() {
-        metrics = null;
         observations = null;
         currentObservation = null;
-        if (telemetry != null) telemetry.end();
         for (int i = 0; i < FAST_HEADER_SLOTS; i++) {
             ActiveSegment seg = fastSlots[i];
             if (seg != null) {
@@ -349,6 +355,8 @@ final class UmpAudioTap {
             }
             overflowSlots.clear();
         }
+        metrics = null;
+        if (telemetry != null) telemetry.end();
         activeSlotCount = 0;
         inFlightBytes = 0;
         currentMediaTarget = null;
@@ -362,7 +370,8 @@ final class UmpAudioTap {
     private void appendToTarget(ActiveSegment target, ByteBuffer src, int srcPos, int count) {
         if (count <= 0) return;
         int needed = target.length + count;
-        if (needed > maxSegmentBytes) {
+        target.touched = ++tick;
+        if (needed > maxSegmentBytes || (target.expectedContentLength > 0 && needed > target.expectedContentLength)) {
             abortSegment(target);
             return;
         }
@@ -615,7 +624,7 @@ final class UmpAudioTap {
         // Fast exit for video itags: zero String allocations, clear any stale slot.
         String container = AudioItags.containerForItag(itag);
         if (container == null && metrics != null) metrics.videoFormat(itag);
-        if (container == null || compression == COMPRESSION_GZIP || contentLength > maxSegmentBytes) {
+        if (container == null || (compression == COMPRESSION_GZIP && !isInitSeg) || contentLength > maxSegmentBytes) {
             replaceSlot(headerId, null);
             return;
         }
@@ -623,6 +632,7 @@ final class UmpAudioTap {
         String videoId = videoIdOff >= 0 && videoIdLen > 0
                 ? new String(data, videoIdOff, videoIdLen, StandardCharsets.UTF_8)
                 : fallbackVideoId;
+        if (metrics != null) metrics.audioHeader(isInitSeg, sequenceNumber, videoId != null && !videoId.isEmpty());
         if (videoId == null || videoId.isEmpty()) {
             replaceSlot(headerId, null);
             return;
@@ -651,13 +661,30 @@ final class UmpAudioTap {
 
         // Clear/flush any previous occupant first so slot/memory budgets stay accurate.
         replaceSlot(headerId, null);
-        if (activeSlotCount >= MAX_ACTIVE_SLOTS || inFlightBytes + initialCap > MAX_IN_FLIGHT_BYTES) {
-            return;
+        while (activeSlotCount >= MAX_ACTIVE_SLOTS || inFlightBytes + initialCap > MAX_IN_FLIGHT_BYTES) {
+            long oldest = Long.MAX_VALUE, victim = -1;
+            for (int i = 0; i < fastSlots.length; i++) {
+                ActiveSegment slot = fastSlots[i];
+                if (slot != null && slot.touched < oldest && (isInitSeg || !slot.isInitSeg)) {
+                    victim = i;
+                    oldest = slot.touched;
+                }
+            }
+            if (overflowSlots != null) for (var entry : overflowSlots.entrySet()) {
+                ActiveSegment slot = entry.getValue();
+                if (slot.touched < oldest && (isInitSeg || !slot.isInitSeg)) {
+                    victim = entry.getKey();
+                    oldest = slot.touched;
+                }
+            }
+            if (victim < 0) return;
+            replaceSlot(victim, null);
         }
 
         ActiveSegment seg = new ActiveSegment(
                 videoId, itag, container, xtags, isInitSeg, sequenceNumber,
                 startRange, startMs, durationMs, contentLength, initialCap);
+        seg.touched = ++tick;
         putNewSlot(headerId, seg);
     }
 
@@ -682,12 +709,16 @@ final class UmpAudioTap {
         if (seg.buffer != null) {
             inFlightBytes = Math.max(0, inFlightBytes - seg.buffer.length);
         }
-        if (seg.aborted || seg.length <= 0 || seg.buffer == null) {
+        if (seg.aborted || seg.buffer == null) {
             return;
         }
-        if (onlyIfComplete && !seg.isCompleteByContentLength()) {
+        // A premature MEDIA_END is not proof of a full cluster. Never let a
+        // truncated init or body permanently occupy a sequence in the store.
+        if ((onlyIfComplete || seg.expectedContentLength > 0) && !seg.isCompleteByContentLength()) {
+            if (metrics != null && seg.expectedContentLength > 0) metrics.truncatedMedia();
             return;
         }
+        if (seg.length <= 0) return;
         byte[] data = seg.buffer;
         seg.buffer = null;
         sink.onAudioSegment(new CapturedSegment(

@@ -160,7 +160,10 @@ public final class StreamAudioCapture {
 
     private static final class PlainStreamTap {
         @Nullable
-        final UmpAudioTap umpTap;
+        UmpAudioTap umpTap;
+        StreamMetrics pendingMetrics;
+        UmpAudioTap.Sink pendingSink;
+        boolean reportedFormat;
         @Nullable
         final String videoId;
         final int itag;
@@ -174,9 +177,10 @@ public final class StreamAudioCapture {
         long stagingStartOffset;
         int readStartPosition;
 
-        PlainStreamTap(UmpAudioTap umpTap) {
-            this.umpTap = umpTap;
-            this.videoId = null;
+        PlainStreamTap(StreamMetrics metrics, UmpAudioTap.Sink sink, String hint) {
+            pendingMetrics = metrics;
+            pendingSink = sink;
+            this.videoId = hint;
             this.itag = -1;
             this.contentLength = -1;
         }
@@ -334,7 +338,7 @@ public final class StreamAudioCapture {
             String authoritativeHint = resolveAuthoritativeVideoId(url);
             UmpAudioTap tap = new UmpAudioTap(
                     StreamAudioCapture::acceptAudioSegment,
-                    StreamAudioCapture::enqueueCapturedSegment,
+                    umpSink(url),
                     MAX_SINGLE_SEGMENT_BYTES,
                     authoritativeHint, StreamTelemetry.open(url, umpTransport(url), authoritativeHint)
             );
@@ -408,23 +412,18 @@ public final class StreamAudioCapture {
         if (isOfflineDownload || url == null || !isEnabled()) {
             return;
         }
-        if (!isGoogleVideoPlaybackUrl(url)) {
-            return;
-        }
         try {
-            // Route both ump=1 and sabr=* responses through UmpAudioTap (never raw byte ranges).
-            if ("1".equals(extractQueryParam(url, "ump")) || extractQueryParam(url, "sabr") != null) {
+            // Onesie may arrive through CronetDataSource, not the NetFetch callbacks.
+            if (isUmpMediaUrl(url)) {
                 String hint = resolveAuthoritativeVideoId(url);
-                UmpAudioTap tap = new UmpAudioTap(
-                        StreamAudioCapture::acceptAudioSegment,
-                        StreamAudioCapture::enqueueCapturedSegment,
-                        MAX_SINGLE_SEGMENT_BYTES,
-                        hint, StreamTelemetry.open(url, umpTransport(url), hint)
-                );
-                plainTapOnThread.set(new PlainStreamTap(tap));
+                // A request builder is not evidence of a CronetDataSource read.
+                // Retain only allowlisted fields, never the source URL.
+                plainTapOnThread.set(new PlainStreamTap(new StreamMetrics(url, umpTransport(url), hint,
+                        android.os.SystemClock.elapsedRealtime()), umpSink(url), hint));
                 return;
             }
 
+            if (!isGoogleVideoPlaybackUrl(url)) return;
             // Raw HTTP byte-range stream: immediately ignore non-audio itags (zero cost on reads).
             int itag = parseIntOrDefault(extractQueryParam(url, "itag"), -1);
             if (!AudioItags.isAudioItag(itag)) {
@@ -489,6 +488,12 @@ public final class StreamAudioCapture {
         if (count <= 0) return;
 
         try {
+            if (tap.pendingMetrics != null) {
+                tap.umpTap = new UmpAudioTap(StreamAudioCapture::acceptAudioSegment, tap.pendingSink,
+                        MAX_SINGLE_SEGMENT_BYTES, tap.videoId, StreamTelemetry.open(tap.pendingMetrics));
+                tap.pendingMetrics = null;
+                tap.pendingSink = null;
+            }
             if (tap.umpTap != null) {
                 tap.umpTap.feed(buffer, startPos, endPos);
             } else {
@@ -496,7 +501,10 @@ public final class StreamAudioCapture {
                     StreamMetrics sample = tap.telemetry.begin(count);
                     if (sample != null) {
                         try {
-                            sample.audioFormat(tap.videoId, tap.itag, tap.tags);
+                            if (!tap.reportedFormat) {
+                                sample.audioFormat(tap.videoId, tap.itag, tap.tags);
+                                tap.reportedFormat = true;
+                            }
                             sample.media();
                         } finally {
                             tap.telemetry.finishChunk();
@@ -594,6 +602,78 @@ public final class StreamAudioCapture {
         return true;
     }
 
+    // A compressed init is small. Inflate only on the staging worker and always
+    // pass the decoded bytes through the normal container and DRM checks.
+    static UmpAudioTap.CapturedSegment decodeInit(UmpAudioTap.CapturedSegment segment) throws IOException {
+        if (!segment.isInitSeg()) return segment;
+        byte[] data = segment.data();
+        int len = segment.length();
+        if (len >= 2 && data[0] == 31 && data[1] == (byte) 139) {
+            try (var gzip = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(data, 0, len));
+                 var out = new java.io.ByteArrayOutputStream()) {
+                byte[] chunk = new byte[4096];
+                for (int n; (n = gzip.read(chunk)) != -1;) {
+                    if (out.size() + n > 256 * 1024) return null;
+                    out.write(chunk, 0, n);
+                }
+                data = out.toByteArray();
+                len = data.length;
+            }
+        }
+        if (len < 12) return null;
+        if (AudioItags.CONTAINER_WEBM.equals(segment.container())) {
+            if (data[0] != 26 || data[1] != 69 || data[2] != (byte) 223 || data[3] != (byte) 163) return null;
+            boolean tracks = false;
+            for (int i = 4; i + 4 < len; i++) {
+                if (data[i] == 22 && data[i+1] == 84 && data[i+2] == (byte) 174 && data[i+3] == 107) {
+                    int width = Integer.numberOfLeadingZeros(data[i+4] & 255) - 23;
+                    if (width > 8 || i + 4 + width > len) continue;
+                    long size = data[i+4] & (255 >>> width);
+                    for (int j = 1; j < width; j++) size = size * 256 + (data[i+4+j] & 255);
+                    if (size > 0 && size <= len-i-4-width) { tracks = true; break; }
+                }
+            }
+            if (!tracks) return null;
+        } else {
+            boolean moov = false;
+            ByteBuffer boxes = ByteBuffer.wrap(data, 0, len);
+            for (int i = 0; i + 8 <= len;) {
+                int size = boxes.getInt(i);
+                if (size < 8 || size > len-i) return null;
+                if (boxes.getInt(i+4) == 0x6d6f6f76) { moov = true; break; }
+                i += size;
+            }
+            if (!moov) return null;
+        }
+        if (data == segment.data()) return segment;
+        return new UmpAudioTap.CapturedSegment(segment.videoId(), segment.itag(), segment.container(),
+                segment.xtags(), true, segment.sequenceNumber(), segment.startRange(), segment.startMs(),
+                segment.durationMs(), data, len);
+    }
+
+    private static UmpAudioTap.Sink umpSink(String url) {
+        long first = parseRangeStart(extractQueryParam(url, "range"));
+        int itag = parseIntOrDefault(extractQueryParam(url, "itag"), -1);
+        if (first < 0 || !AudioItags.isAudioItag(itag) || !"ump".equals(umpTransport(url)))
+            return StreamAudioCapture::enqueueCapturedSegment;
+        long total = parseLongOrDefault(extractQueryParam(url, "clen"), -1L);
+        return new UmpAudioTap.Sink() {
+            boolean firstPart = true;
+
+            public void onAudioSegment(UmpAudioTap.CapturedSegment part) {
+                boolean initial = firstPart;
+                firstPart = false;
+                if (part.isInitSeg() || part.sequenceNumber() >= 0 || part.itag() != itag) {
+                    enqueueCapturedSegment(part);
+                    return;
+                }
+                long start = part.startRange() >= 0 ? part.startRange() : initial && first == 0 ? 0 : -1;
+                if (start < first || (total > 0 && start > total - part.length())) return;
+                enqueuePlainRange(part.videoId(), itag, start, total, part.data(), part.length(), part.xtags());
+            }
+        };
+    }
+
     private static void enqueueCapturedSegment(UmpAudioTap.CapturedSegment segment) {
         long backingBytes = segment.data().length;
         if (!tryReserveQueueBytes(backingBytes)) {
@@ -619,7 +699,9 @@ public final class StreamAudioCapture {
                     if (s == null) return;
                     String variant = keyForTags(segment.xtags());
                     if (covered(segment.videoId(), segment.xtags(), segment.itag())) return;
-                    AudioSegmentStore.WriteOutcome outcome = s.writeSegment(segment, quota, variant,
+                    UmpAudioTap.CapturedSegment decoded = decodeInit(segment);
+                    if (decoded == null) return;
+                    AudioSegmentStore.WriteOutcome outcome = s.writeSegment(decoded, quota, variant,
                             knownDurationsMs.getOrDefault(segment.videoId(), 0L));
                     if (outcome == AudioSegmentStore.WriteOutcome.WRITTEN && epoch == clearEpoch.get()) {
                         ListeningArchive.onAudioStaged(gen, segment.videoId(), segment.itag(), segment.container(), variant);

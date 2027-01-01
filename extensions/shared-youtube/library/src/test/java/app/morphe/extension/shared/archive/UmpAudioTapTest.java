@@ -334,4 +334,44 @@ public class UmpAudioTapTest {
         assertFalse(result.has("first_media_ms"));
         assertEquals(1, result.getInt("sabr_errors"));
     }
+
+    @Test public void prematureMediaEndCannotPoisonAnInitOrMediaSlot() throws Exception {
+        var sample = new StreamMetrics("", "onesie", null, 0);
+        var captured = new ArrayList<UmpAudioTap.CapturedSegment>();
+        var tap = new UmpAudioTap((id, itag, init, start, duration, bytes, tags) -> true,
+                captured::add, 65536, null);
+        var out = new ByteArrayOutputStream();
+        for (boolean init : new boolean[]{true, false}) {
+            for (int bytes : new int[]{3, 5}) {
+                writePart(out, 20, buildMediaHeader(1, "abcdefghijk", 251, null, init, 1, 0, 0, 0, 5, 0, 0));
+                writePart(out, 21, buildMediaPayload(1, new byte[bytes]));
+                writePart(out, 22, buildMediaEnd(1));
+            }
+        }
+        tap.parse(ByteBuffer.wrap(out.toByteArray()), 0, out.size(), sample);
+        assertEquals(2, captured.size());
+        assertEquals(5, captured.get(0).length());
+        assertEquals(2, sample.payload().getInt("truncated_audio_parts"));
+        assertEquals(2, sample.payload().getInt("audio_init_headers"));
+        assertEquals(1, sample.payload().getInt("first_audio_sequence"));
+    }
+
+    @Test public void compressedInitSurvivesAbandonedMediaSlots() throws Exception {
+        var captured = new ArrayList<UmpAudioTap.CapturedSegment>();
+        var tap = new UmpAudioTap((a,b,c,d,e,f,g) -> true, captured::add, 65536, null);
+        var out = new ByteArrayOutputStream();
+        for (int i = 1; i <= 6; i++)
+            writePart(out, 20, buildMediaHeader(i, "abcdefghijk", 251, null, false, i, 100, 0, 100, 7, 0, 0));
+        byte[] init = {26,69,-33,-93,24,83,-128,103,22,84,-82,107,-127,1};
+        var compressed = new ByteArrayOutputStream();
+        try (var gzip = new java.util.zip.GZIPOutputStream(compressed)) { gzip.write(init); }
+        writePart(out, 20, buildMediaHeader(0, "abcdefghijk", 251, null, true, -1, 0, -1, 0, compressed.size(), 2, 0));
+        writePart(out, 21, buildMediaPayload(0, compressed.toByteArray()));
+        var sample = new StreamMetrics("", "sabr", null, 0);
+        tap.parse(ByteBuffer.wrap(out.toByteArray()), 0, out.size(), sample);
+        tap.reset();
+        assertEquals(6, sample.payload().getInt("truncated_audio_parts"));
+        assertEquals(1, captured.size());
+        assertArrayEquals(init, StreamAudioCapture.decodeInit(captured.get(0)).data());
+    }
 }

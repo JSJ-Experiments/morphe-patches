@@ -45,20 +45,25 @@ final class StreamTelemetry implements Runnable {
     private long closedAt;
     private volatile long lastChunk = -1;
 
-    private StreamTelemetry(String url, String transport, String hint) {
-        metrics = new StreamMetrics(url, transport, hint, SystemClock.elapsedRealtime());
+    private StreamTelemetry(StreamMetrics metrics) {
+        this.metrics = metrics;
         provider = MicroGStreamSpoofingPatch.archiveProviderState();
     }
 
     @Nullable
     static StreamTelemetry open(String url, String transport, @Nullable String hint) {
+        return open(new StreamMetrics(url, transport, hint, SystemClock.elapsedRealtime()));
+    }
+
+    @Nullable
+    static StreamTelemetry open(StreamMetrics metrics) {
         if (pending.incrementAndGet() > LIMIT) {
             pending.decrementAndGet();
             return null;
         }
         boolean submitted = false;
         try {
-            StreamTelemetry sample = new StreamTelemetry(url, transport, hint);
+            StreamTelemetry sample = new StreamTelemetry(metrics);
             timer.execute(sample::start);
             submitted = true;
             return sample;

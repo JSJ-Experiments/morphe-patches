@@ -277,7 +277,10 @@ final class ArchiveOffloadClient {
             throw new IOException("Track-aware archive server required; staged audio retained");
         }
         // Step 2: Read pending batch from SQLite on archive IO thread.
-        ArchiveStore.PendingBatch batch = ListeningArchive.queryBlocking(db -> db.readPendingBatch(200));
+        ArchiveStore.PendingBatch batch = ListeningArchive.queryBlocking(db -> {
+            db.applyForgotten(missingResp.optJSONArray("forgotten"));
+            return db.readPendingBatch(200);
+        });
         int pushedSpans = 0;
         int pushedEvents = 0;
 
@@ -465,6 +468,10 @@ final class ArchiveOffloadClient {
         summary.append(", ").append(pushedSpans).append(" spans, ").append(pushedEvents).append(" events, ").append(offloadedThumbs).append(" covers");
         if (!settingsNote.isEmpty()) summary.append(" · ").append(settingsNote);
 
+        if (missingResp.optInt("sync_health") == 1) {
+            JSONObject health = ListeningArchive.queryBlocking(ArchiveStore::syncHealth);
+            postJson(baseUrl + "/v1/sync-health", token, appId, deviceName, appVersion, health);
+        }
         String finalSummary = summary.toString();
         long syncedAt = System.currentTimeMillis();
         ListeningArchive.queryBlocking(db -> {

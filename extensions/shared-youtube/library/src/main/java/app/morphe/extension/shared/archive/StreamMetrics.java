@@ -20,6 +20,16 @@ final class StreamMetrics {
     private boolean differentTracks;
     private boolean drc;
     private long audioMs;
+    private int initHeaders, missingIdentity, truncatedMedia;
+    private long firstSequence = -1;
+
+    void audioHeader(boolean init, long sequence, boolean identified) {
+        if (init) initHeaders++;
+        else if (sequence >= 0 && firstSequence < 0) firstSequence = sequence;
+        if (!identified) missingIdentity++;
+    }
+
+    void truncatedMedia() { truncatedMedia++; }
     private int status, errors;
     private long backoff = -1, audioAhead = -1, videoAhead = -1;
 
@@ -132,6 +142,10 @@ final class StreamMetrics {
             out.put("kb_per_s", bytes / (double) elapsed);
             if (audioMs > 0) out.put("audio_seconds_per_s", audioMs / (double) elapsed);
         }
+        if (initHeaders > 0) out.put("audio_init_headers", initHeaders);
+        if (firstSequence >= 0) out.put("first_audio_sequence", firstSequence);
+        if (missingIdentity > 0) out.put("unidentified_audio_headers", missingIdentity);
+        if (truncatedMedia > 0) out.put("truncated_audio_parts", truncatedMedia);
         if (audio > 0) {
             out.put("audio_itag", audio).put("audio_changes", audioChanges)
                     .put("multiple_tracks", differentTracks);

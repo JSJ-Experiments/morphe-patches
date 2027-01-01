@@ -123,6 +123,8 @@ public final class ListeningArchive {
         return result.get();
     }
 
+    static final java.util.concurrent.atomic.AtomicLong dropped = new java.util.concurrent.atomic.AtomicLong();
+
     static void execute(boolean interactive, Operation operation) {
         try {
             io.execute(() -> {
@@ -130,11 +132,13 @@ public final class ListeningArchive {
                     if (store == null) store = new ArchiveStore(Utils.getContext());
                     operation.run(store);
                 } catch (Exception ex) {
+                    if (!interactive) dropped.incrementAndGet();
                     Logger.printException(() -> "Listening archive operation failed", ex);
                     if (interactive) notifyUser(false);
                 }
             });
         } catch (java.util.concurrent.RejectedExecutionException ex) {
+            if (!interactive) dropped.incrementAndGet();
             if (interactive) notifyUser(false);
         }
     }

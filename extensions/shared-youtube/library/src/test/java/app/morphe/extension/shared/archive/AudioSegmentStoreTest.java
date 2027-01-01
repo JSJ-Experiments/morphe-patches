@@ -353,4 +353,37 @@ public class AudioSegmentStoreTest {
         assertTrue(store.acknowledge(sent, true, false));
         assertTrue(store.listTracks(true).isEmpty());
     }
+
+    @Test public void verifiedWebmClusterRepairsAResumedSuffixAcrossRestart() throws Exception {
+        File root = temp.newFolder();
+        String video = "abcdefghijk";
+        var store = new AudioSegmentStore(root);
+        byte[] init = {1, 2};
+        store.writeSegment(seg(video, 251, "webm", true, -1, init), 1000000);
+        byte[] shortData = {11, 12, 13};
+        byte[] full = {31, 67, -74, 117, -123, 9, 10, 11, 12, 13};
+        java.util.function.Function<byte[], UmpAudioTap.CapturedSegment> part = data ->
+                new UmpAudioTap.CapturedSegment(video, 251, "webm", "", false, 1, 2, -1, 0, data, data.length);
+        store.writeSegment(part.apply(shortData), 1000000);
+        var before = store.listTracks(true).get(0);
+        byte[] mismatch = full.clone();
+        mismatch[9]++;
+        assertEquals(AudioSegmentStore.WriteOutcome.DUPLICATE, store.writeSegment(part.apply(mismatch), 1000000));
+        assertEquals(AudioSegmentStore.WriteOutcome.WRITTEN, store.writeSegment(part.apply(full), 1000000));
+        assertFalse(store.acknowledge(before, true, false));
+        var cold = new AudioSegmentStore(root);
+        var after = cold.listTracks(true).get(0);
+        assertEquals(1, after.segmentCount());
+        assertEquals(12, after.captureBytes());
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        assertTrue(cold.assemble(video, 251, out));
+        assertArrayEquals(concat(init, full), out.toByteArray());
+        try (var file = new java.io.RandomAccessFile(root.listFiles()[0], "rw")) {
+            file.setLength(file.length() - 1);
+        }
+        var recovered = new AudioSegmentStore(root);
+        out.reset();
+        assertTrue(recovered.assemble(video, 251, out));
+        assertArrayEquals(concat(init, shortData), out.toByteArray());
+    }
 }

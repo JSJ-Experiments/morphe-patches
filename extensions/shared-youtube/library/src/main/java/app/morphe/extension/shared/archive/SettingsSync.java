@@ -133,7 +133,8 @@ final class SettingsSync {
         return ref.get();
     }
 
-    private static void importSettingsOnMainThread(String json) {
+    private static void importSettingsOnMainThread(String json) throws IOException, InterruptedException {
+        AtomicReference<RuntimeException> failure = new AtomicReference<>();
         CountDownLatch latch = new CountDownLatch(1);
         Utils.runOnMainThreadNowOrLater(() -> {
             try {
@@ -143,16 +144,13 @@ final class SettingsSync {
                     AbstractPreferenceFragment.setRestartNeeded();
                 }
             } catch (RuntimeException ex) {
-                Logger.printDebug(() -> "Settings import failed: " + ex.getMessage());
+                failure.set(ex);
             } finally {
                 latch.countDown();
             }
         });
-        try {
-            latch.await(5, TimeUnit.SECONDS);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
-        }
+        if (!latch.await(5, TimeUnit.SECONDS)) throw new IOException("Settings import timed out");
+        if (failure.get() != null) throw new IOException("Settings import failed", failure.get());
     }
 
     private record HttpResult(int code, JSONObject json) {}

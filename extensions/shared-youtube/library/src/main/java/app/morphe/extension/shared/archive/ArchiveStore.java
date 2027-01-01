@@ -64,6 +64,7 @@ final class ArchiveStore {
         db.execSQL("CREATE INDEX IF NOT EXISTS by_event_ts ON events(ts DESC)");
         db.execSQL("CREATE TABLE IF NOT EXISTS storage_samples(day_epoch INTEGER PRIMARY KEY," +
                 "total_bytes INTEGER,db_bytes INTEGER,audio_bytes INTEGER,art_bytes INTEGER,recorded_ms INTEGER)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS forgotten(lo INTEGER,hi INTEGER,PRIMARY KEY(lo,hi))");
         db.execSQL("CREATE TABLE IF NOT EXISTS sync_meta(key TEXT PRIMARY KEY,value TEXT)");
 
         // Kept in the no-backup DB, independent of account, server enrollment and settings sync.
@@ -120,7 +121,52 @@ final class ArchiveStore {
         db.execSQL("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
     }
 
+    private boolean forgotten(long start, long elapsed) {
+        try (Cursor c = db.rawQuery("SELECT 1 FROM forgotten WHERE lo<? AND hi>? LIMIT 1",
+                new String[]{Long.toString(start + Math.max(1, elapsed)), Long.toString(start)})) {
+            return c.moveToFirst();
+        }
+    }
+
+    void applyForgotten(JSONArray windows) throws Exception {
+        if (windows == null || windows.length() == 0) return;
+        db.beginTransaction();
+        try {
+            for (int i = 0; i < windows.length(); i++) {
+                JSONArray pair = windows.getJSONArray(i);
+                long lo = pair.getLong(0), hi = pair.getLong(1);
+                if (lo <= 0 || hi <= lo || hi > System.currentTimeMillis() + 86400000L)
+                    throw new IOException("Invalid history window");
+                db.execSQL("INSERT OR IGNORE INTO forgotten VALUES(?,?)", new Object[]{lo, hi});
+                String[] args = {Long.toString(hi), Long.toString(lo)};
+                String spans = "started<? AND started+max(1,elapsed)>CAST(? AS INTEGER)";
+                String events = "ts<? AND ts>=?";
+                db.execSQL("CREATE TEMP TABLE IF NOT EXISTS forgotten_videos(id TEXT PRIMARY KEY)");
+                db.execSQL("INSERT OR IGNORE INTO forgotten_videos SELECT video FROM spans WHERE " + spans, args);
+                db.execSQL("INSERT OR IGNORE INTO forgotten_videos SELECT video FROM events WHERE " + events, args);
+                db.delete("spans", spans, args);
+                db.delete("events", events, args);
+            }
+            db.execSQL("DELETE FROM media WHERE id IN forgotten_videos AND id NOT IN " +
+                    "(SELECT video FROM spans UNION SELECT video FROM events WHERE video IS NOT NULL)");
+            db.execSQL("DROP TABLE forgotten_videos");
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    JSONObject syncHealth() throws Exception {
+        return new JSONObject().put("installation", installationId)
+                .put("pending", queryLong("SELECT (SELECT COUNT(*) FROM spans WHERE synced=0)+" +
+                        "(SELECT COUNT(*) FROM events WHERE synced=0)"))
+                .put("oldest", queryLong("SELECT COALESCE(MIN(t),0) FROM (SELECT MIN(started) t FROM spans " +
+                        "WHERE synced=0 UNION ALL SELECT MIN(ts) FROM events WHERE synced=0)"))
+                .put("dropped", ListeningArchive.dropped.get());
+    }
+
     void save(PlaybackRanges.Range r, String title, String artist, long duration, String accountId) {
+        if (forgotten(r.started(), r.elapsed())) return;
         String safeAccount = accountId == null ? "" : accountId;
         db.beginTransaction();
         try {
@@ -151,6 +197,7 @@ final class ArchiveStore {
 
     void recordEvent(long ts, String kind, String videoId, String payload, String accountId) {
         String safeAccount = accountId == null ? "" : accountId;
+        if (forgotten(ts, 1)) return;
         db.execSQL("INSERT INTO events(ts,kind,video,payload,account_id,synced) VALUES(?,?,?,?,?,0)",
                 new Object[]{ts, kind, videoId, payload, safeAccount});
     }
