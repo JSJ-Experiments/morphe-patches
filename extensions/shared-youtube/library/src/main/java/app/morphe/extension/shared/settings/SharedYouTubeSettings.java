@@ -50,6 +50,13 @@ import app.morphe.extension.shared.theme.ThemeColorPatch.ThemeColorLight;
  * or reference this class.
  */
 public class SharedYouTubeSettings extends BaseSettings {
+    public static final BooleanSetting ARCHIVE_ENABLED = new BooleanSetting("morphe_archive_enabled", FALSE, false, ImportExport.EXCLUDE);
+    public static final BooleanSetting ARCHIVE_AUDIO = new BooleanSetting("morphe_archive_audio", FALSE, false, ImportExport.EXCLUDE);
+    public static final IntegerSetting ARCHIVE_AUDIO_MAX_MB = new IntegerSetting("morphe_archive_audio_max_mb", 256);
+    public static final BooleanSetting ARCHIVE_ART = new BooleanSetting("morphe_archive_art", FALSE, false, ImportExport.EXCLUDE);
+    public static final BooleanSetting ARCHIVE_CHARGING = new BooleanSetting("morphe_archive_charging", TRUE);
+    public static final IntegerSetting ARCHIVE_MIN_BATTERY = new IntegerSetting("morphe_archive_min_battery", 70);
+    public static final IntegerSetting ARCHIVE_MAX_MINUTES = new IntegerSetting("morphe_archive_max_minutes", 15);
 
     public static final BooleanSetting SETTINGS_INITIALIZED = new BooleanSetting("morphe_settings_initialized", FALSE, false, ImportExport.EXCLUDE);
 

@@ -1,0 +1,44 @@
+package app.morphe.patches.music.interaction.archive
+
+import app.morphe.patcher.patch.patch
+import app.morphe.patches.music.misc.auth.authHookPatch
+import app.morphe.patches.music.misc.extension.sharedExtensionPatch
+import app.morphe.patches.music.misc.request.mediaRequestPatch
+import app.morphe.patches.music.misc.settings.PreferenceScreen
+import app.morphe.patches.music.misc.settings.settingsPatch
+import app.morphe.patches.music.shared.Constants.COMPATIBILITY_YOUTUBE_MUSIC
+import app.morphe.patches.music.video.information.musicVideoInformationPatch
+import app.morphe.patches.music.video.information.musicVideoTimeHook
+import app.morphe.patches.shared.interaction.archive.listeningArchivePatch
+import app.morphe.patches.shared.misc.mediasession.addSetMetadataHook
+import app.morphe.patches.shared.misc.mediasession.addSetPlaybackStateHook
+import app.morphe.patches.shared.misc.mediasession.mediaSessionHookPatch
+import app.morphe.patches.shared.misc.request.hookMediaRequest
+import app.morphe.patches.shared.misc.request.hookMediaResponseChunk
+
+private const val HOOK = "Lapp/morphe/extension/music/patches/ArchiveHook;"
+private const val STREAM_CAPTURE = "Lapp/morphe/extension/shared/archive/StreamAudioCapture;"
+
+private val archiveHooks = patch {
+    dependsOn(
+        sharedExtensionPatch,
+        settingsPatch,
+        authHookPatch,
+        musicVideoInformationPatch,
+        mediaSessionHookPatch,
+        mediaRequestPatch
+    )
+    execute {
+        musicVideoTimeHook(HOOK, "onTick")
+        addSetMetadataHook("${HOOK}->onMetadata(Landroid/media/MediaMetadata;)V")
+        addSetPlaybackStateHook("${HOOK}->onPlaybackState(Landroid/media/session/PlaybackState;)V")
+        hookMediaRequest("${STREAM_CAPTURE}->onMediaRequest")
+        hookMediaResponseChunk("${STREAM_CAPTURE}->onMediaResponseChunk")
+    }
+}
+
+@Suppress("unused")
+val listeningArchivePatch = listeningArchivePatch(PreferenceScreen.PLAYER) {
+    dependsOn(archiveHooks)
+    compatibleWith(COMPATIBILITY_YOUTUBE_MUSIC)
+}

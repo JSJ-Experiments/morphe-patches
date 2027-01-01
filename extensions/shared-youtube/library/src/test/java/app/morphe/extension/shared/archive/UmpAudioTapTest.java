@@ -1,0 +1,231 @@
+package app.morphe.extension.shared.archive;
+
+import com.google.protobuf.CodedOutputStream;
+
+import org.junit.Test;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+import static org.junit.Assert.*;
+
+public class UmpAudioTapTest {
+
+    private static void writeUmpVarint(ByteArrayOutputStream out, long value) {
+        if (value < 0x80) {
+            out.write((int) value);
+        } else if (value < 0x4000) {
+            out.write((int) (0x80 | (value & 0x3F)));
+            out.write((int) (value >>> 6));
+        } else if (value < 0x200000) {
+            out.write((int) (0xC0 | (value & 0x1F)));
+            out.write((int) ((value >>> 5) & 0xFF));
+            out.write((int) ((value >>> 13) & 0xFF));
+        } else if (value < 0x10000000) {
+            out.write((int) (0xE0 | (value & 0x0F)));
+            out.write((int) ((value >>> 4) & 0xFF));
+            out.write((int) ((value >>> 12) & 0xFF));
+            out.write((int) ((value >>> 20) & 0xFF));
+        } else {
+            out.write(0xF0);
+            out.write((int) (value & 0xFF));
+            out.write((int) ((value >>> 8) & 0xFF));
+            out.write((int) ((value >>> 16) & 0xFF));
+            out.write((int) ((value >>> 24) & 0xFF));
+        }
+    }
+
+    private static void writePart(ByteArrayOutputStream out, int partType, byte[] payload) throws IOException {
+        writeUmpVarint(out, partType);
+        writeUmpVarint(out, payload.length);
+        out.write(payload);
+    }
+
+    private static byte[] buildMediaHeader(int headerId, String videoId, int itag, String xtags,
+                                           boolean isInit, long seq, long startRange, long startMs, long durMs,
+                                           long contentLength, int compression, int formatIdItag) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        CodedOutputStream cos = CodedOutputStream.newInstance(bos);
+        // Simulate proto3 omitting header_id when 0.
+        if (headerId > 0) cos.writeInt32(1, headerId);
+        if (videoId != null) cos.writeString(2, videoId);
+        if (itag > 0) cos.writeInt32(3, itag);
+        if (xtags != null && !xtags.isEmpty()) cos.writeString(5, xtags);
+        if (startRange >= 0) cos.writeInt64(6, startRange);
+        if (compression > 0) cos.writeInt32(7, compression);
+        if (isInit) cos.writeBool(8, true);
+        if (seq >= 0) cos.writeInt64(9, seq);
+        if (startMs >= 0) cos.writeInt64(11, startMs);
+        if (durMs > 0) cos.writeInt64(12, durMs);
+        if (formatIdItag > 0) {
+            ByteArrayOutputStream fmt = new ByteArrayOutputStream();
+            CodedOutputStream fcos = CodedOutputStream.newInstance(fmt);
+            fcos.writeInt32(1, formatIdItag);
+            fcos.flush();
+            cos.writeByteArray(13, fmt.toByteArray());
+        }
+        if (contentLength >= 0) cos.writeInt64(14, contentLength);
+        cos.flush();
+        return bos.toByteArray();
+    }
+
+    private static byte[] buildMediaPayload(int headerId, byte[] mediaBytes) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        writeUmpVarint(bos, headerId);
+        bos.write(mediaBytes);
+        return bos.toByteArray();
+    }
+
+    private static byte[] buildMediaEnd(int headerId) {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        writeUmpVarint(bos, headerId);
+        return bos.toByteArray();
+    }
+
+    @Test
+    public void capturesAudioAndSkipsVideoAcrossOneByteDirectChunks() throws IOException {
+        ByteArrayOutputStream stream = new ByteArrayOutputStream();
+        // Onesie control parts (should be skipped cleanly)
+        writePart(stream, 10, new byte[]{1, 2, 3, 4});
+        writePart(stream, 11, new byte[200]);
+
+        // Video segment (itag 248) -> must be completely ignored
+        writePart(stream, UmpAudioTap.PART_MEDIA_HEADER,
+                buildMediaHeader(1, "dQw4w9WgXcQ", 248, null, false, 1, 0, 0, 5000, 4096, 0, 0));
+        writePart(stream, UmpAudioTap.PART_MEDIA, buildMediaPayload(1, new byte[4096]));
+        writePart(stream, UmpAudioTap.PART_MEDIA_END, buildMediaEnd(1));
+
+        // Audio init segment with proto3-omitted header_id = 0 and xtags!
+        byte[] initBytes = "WEBM_INIT_HDR".getBytes(StandardCharsets.US_ASCII);
+        writePart(stream, UmpAudioTap.PART_MEDIA_HEADER,
+                buildMediaHeader(0, "dQw4w9WgXcQ", 251, "drc=1", true, -1, 0, -1, 0, initBytes.length, 0, 0));
+        writePart(stream, UmpAudioTap.PART_MEDIA, buildMediaPayload(0, initBytes));
+        writePart(stream, UmpAudioTap.PART_MEDIA_END, buildMediaEnd(0));
+
+        // Audio media segment split across TWO PART_MEDIA frames
+        byte[] partA = "AUDIO_FRAME_A_".getBytes(StandardCharsets.US_ASCII);
+        byte[] partB = "AUDIO_FRAME_B".getBytes(StandardCharsets.US_ASCII);
+        writePart(stream, UmpAudioTap.PART_MEDIA_HEADER,
+                buildMediaHeader(3, "dQw4w9WgXcQ", 251, "drc=1", false, 1, 100, 0, 5000, partA.length + partB.length, 0, 0));
+        writePart(stream, UmpAudioTap.PART_MEDIA, buildMediaPayload(3, partA));
+        writePart(stream, UmpAudioTap.PART_MEDIA, buildMediaPayload(3, partB));
+        writePart(stream, UmpAudioTap.PART_MEDIA_END, buildMediaEnd(3));
+
+        byte[] raw = stream.toByteArray();
+        List<UmpAudioTap.CapturedSegment> captured = new ArrayList<>();
+        UmpAudioTap tap = new UmpAudioTap(
+                (vid, itag, init, startMs, durMs, clen) -> true,
+                captured::add,
+                1024 * 1024,
+                null
+        );
+
+        // Feed 1 byte at a time via a DIRECT ByteBuffer and verify position/limit are never mutated.
+        ByteBuffer single = ByteBuffer.allocateDirect(1);
+        for (byte b : raw) {
+            single.clear();
+            single.put(b);
+            single.flip();
+            int posBefore = single.position();
+            int limBefore = single.limit();
+            tap.feed(single);
+            assertEquals(posBefore, single.position());
+            assertEquals(limBefore, single.limit());
+        }
+
+        assertEquals(2, captured.size());
+        UmpAudioTap.CapturedSegment initSeg = captured.get(0);
+        assertEquals("dQw4w9WgXcQ", initSeg.videoId());
+        assertEquals(251, initSeg.itag());
+        assertEquals("drc=1", initSeg.xtags());
+        assertEquals(AudioItags.CONTAINER_WEBM, initSeg.container());
+        assertTrue(initSeg.isInitSeg());
+        assertArrayEquals(initBytes, Arrays.copyOf(initSeg.data(), initSeg.length()));
+
+        UmpAudioTap.CapturedSegment mediaSeg = captured.get(1);
+        assertFalse(mediaSeg.isInitSeg());
+        assertEquals(1L, mediaSeg.sequenceNumber());
+        assertEquals(5000L, mediaSeg.durationMs());
+        assertArrayEquals("AUDIO_FRAME_A_AUDIO_FRAME_B".getBytes(StandardCharsets.US_ASCII),
+                Arrays.copyOf(mediaSeg.data(), mediaSeg.length()));
+    }
+
+    @Test
+    public void flushesCompletedSegmentOnHeaderReuseAndReset() throws IOException {
+        ByteArrayOutputStream stream = new ByteArrayOutputStream();
+        byte[] s1 = "SEG_ONE_EXACT".getBytes(StandardCharsets.US_ASCII);
+        byte[] s2 = "SEG_TWO_EXACT".getBytes(StandardCharsets.US_ASCII);
+
+        // Segment 1 receives exact contentLength bytes, then header_id 2 is reused WITHOUT PART_MEDIA_END.
+        writePart(stream, UmpAudioTap.PART_MEDIA_HEADER,
+                buildMediaHeader(2, "dQw4w9WgXcQ", 251, null, false, 1, 0, 0, 5000, s1.length, 0, 0));
+        writePart(stream, UmpAudioTap.PART_MEDIA, buildMediaPayload(2, s1));
+
+        // Segment 2 reuses header_id 2, receives exact contentLength bytes, then stream ends (reset()).
+        writePart(stream, UmpAudioTap.PART_MEDIA_HEADER,
+                buildMediaHeader(2, "dQw4w9WgXcQ", 251, null, false, 2, 100, 5000, 5000, s2.length, 0, 0));
+        writePart(stream, UmpAudioTap.PART_MEDIA, buildMediaPayload(2, s2));
+
+        List<UmpAudioTap.CapturedSegment> captured = new ArrayList<>();
+        UmpAudioTap tap = new UmpAudioTap(
+                (vid, itag, init, startMs, durMs, clen) -> true,
+                captured::add,
+                1024 * 1024,
+                null
+        );
+        tap.feed(ByteBuffer.wrap(stream.toByteArray()));
+        assertEquals(1, captured.size());
+        assertEquals(1L, captured.get(0).sequenceNumber());
+
+        tap.reset();
+        assertEquals(2, captured.size());
+        assertEquals(2L, captured.get(1).sequenceNumber());
+        assertArrayEquals(s2, Arrays.copyOf(captured.get(1).data(), captured.get(1).length()));
+    }
+
+    @Test
+    public void usesFormatIdFallbackAndSkipsGzipAndOversize() throws IOException {
+        ByteArrayOutputStream stream = new ByteArrayOutputStream();
+
+        // FormatId fallback (itag=0 at top level, format_id.itag=140)
+        byte[] aacBytes = "AAC_SEGMENT".getBytes(StandardCharsets.US_ASCII);
+        writePart(stream, UmpAudioTap.PART_MEDIA_HEADER,
+                buildMediaHeader(5, null, 0, null, false, 7, 500, 10000, 5000, aacBytes.length, 0, 140));
+        writePart(stream, UmpAudioTap.PART_MEDIA, buildMediaPayload(5, aacBytes));
+        writePart(stream, UmpAudioTap.PART_MEDIA_END, buildMediaEnd(5));
+
+        // GZIP compressed segment -> skipped
+        writePart(stream, UmpAudioTap.PART_MEDIA_HEADER,
+                buildMediaHeader(6, "dQw4w9WgXcQ", 140, null, false, 8, 600, 15000, 5000, 16, 2, 0));
+        writePart(stream, UmpAudioTap.PART_MEDIA, buildMediaPayload(6, new byte[16]));
+        writePart(stream, UmpAudioTap.PART_MEDIA_END, buildMediaEnd(6));
+
+        // Oversize segment (> 64KB cap) -> aborted cleanly
+        writePart(stream, UmpAudioTap.PART_MEDIA_HEADER,
+                buildMediaHeader(7, "dQw4w9WgXcQ", 140, null, false, 9, 700, 20000, 5000, -1, 0, 0));
+        writePart(stream, UmpAudioTap.PART_MEDIA, buildMediaPayload(7, new byte[70 * 1024]));
+        writePart(stream, UmpAudioTap.PART_MEDIA_END, buildMediaEnd(7));
+
+        List<UmpAudioTap.CapturedSegment> captured = new ArrayList<>();
+        UmpAudioTap tap = new UmpAudioTap(
+                (vid, itag, init, startMs, durMs, clen) -> true,
+                captured::add,
+                64 * 1024,
+                "fallback123"
+        );
+
+        ByteBuffer buf = ByteBuffer.wrap(stream.toByteArray());
+        tap.feed(buf);
+        assertEquals(0, buf.position());
+        assertEquals(1, captured.size());
+        assertEquals("fallback123", captured.get(0).videoId());
+        assertEquals(140, captured.get(0).itag());
+        assertEquals(AudioItags.CONTAINER_M4A, captured.get(0).container());
+        assertArrayEquals(aacBytes, Arrays.copyOf(captured.get(0).data(), captured.get(0).length()));
+    }
+}

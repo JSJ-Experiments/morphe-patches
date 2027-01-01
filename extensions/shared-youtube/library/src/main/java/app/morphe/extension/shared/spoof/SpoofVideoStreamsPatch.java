@@ -37,6 +37,7 @@ import java.util.Objects;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.archive.StreamAudioCapture;
 import app.morphe.extension.shared.innertube.SavedVideo.OfflineStateAction;
 import app.morphe.extension.shared.innertube.SavedVideo.SavedPlayerResponse;
 import app.morphe.extension.shared.patches.DownloadMode;
@@ -944,6 +945,7 @@ public class SpoofVideoStreamsPatch {
             response.checkFirstPart = false;
             response.sabrError = false;
             if (url == null || !isPlainStreamRequest(url)) {
+                StreamAudioCapture.onPlainStreamOpen(url, priorityDataSource);
                 return url;
             }
 
@@ -952,6 +954,7 @@ public class SpoofVideoStreamsPatch {
                 // Without UMP the server sends a regular redirect, which the app follows.
                 url = url.replace("&ump=1", "");
             }
+            StreamAudioCapture.onPlainStreamOpen(url, priorityDataSource);
             Uri uri = Uri.parse(url);
             response.checkFirstPart = "1".equals(uri.getQueryParameter("ump"));
             if (Logger.isDebugEnabled()) {
@@ -1008,6 +1011,7 @@ public class SpoofVideoStreamsPatch {
      */
     public static boolean isLimitedStreamRangeFinished(long remainingBytes) {
         if (remainingBytes == 0) {
+            StreamAudioCapture.onPlainStreamEnd();
             StreamResponse response = Objects.requireNonNull(streamResponseOnThread.get());
             if (response.transfer != null) {
                 response.endTransfer();
@@ -1027,6 +1031,7 @@ public class SpoofVideoStreamsPatch {
      * Called before the response of a network request is read into the buffer.
      */
     public static void onStreamResponseReadStart(ByteBuffer buffer) {
+        StreamAudioCapture.onPlainStreamReadStart(buffer);
         StreamResponse response = Objects.requireNonNull(streamResponseOnThread.get());
         if (response.checkFirstPart || response.transfer != null) {
             response.readStart = buffer.position();
@@ -1041,6 +1046,7 @@ public class SpoofVideoStreamsPatch {
      * away, over and over, which freezes playback.
      */
     public static void onStreamResponseRead(ByteBuffer buffer) {
+        StreamAudioCapture.onPlainStreamRead(buffer);
         StreamResponse response = Objects.requireNonNull(streamResponseOnThread.get());
         if (response.transfer != null && buffer.position() > response.readStart) {
             response.onTransferRead(buffer.position() - response.readStart);
@@ -1070,6 +1076,7 @@ public class SpoofVideoStreamsPatch {
             return false;
         }
 
+        StreamAudioCapture.onPlainStreamEnd();
         response.sabrError = false;
         response.retryWithoutUmp = true;
         Logger.printDebug(() -> "Stream response is a SABR error, failing it so the range is requested again without UMP");

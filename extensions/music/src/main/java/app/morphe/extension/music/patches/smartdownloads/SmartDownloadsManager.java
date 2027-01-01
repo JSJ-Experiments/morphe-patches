@@ -28,6 +28,7 @@ import app.morphe.extension.music.settings.Settings;
 import app.morphe.extension.music.shared.VideoInformation;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.archive.ListeningArchive;
 import app.morphe.extension.shared.patches.OfflineVideoExporter;
 import app.morphe.extension.shared.settings.preference.SeekBarPreference;
 
@@ -551,6 +552,7 @@ public final class SmartDownloadsManager {
         worker.removeFromQueue(videoId);
         removeDownloadIfManaged(videoId);
         store.excludeTrack(videoId);
+        ListeningArchive.recordEvent("smart_download_exclude", videoId, null);
         return true;
     }
 
@@ -579,6 +581,7 @@ public final class SmartDownloadsManager {
      */
     public boolean togglePin(String videoId, @Nullable String title, @Nullable String artist) {
         final boolean pinned = store.togglePin(videoId, title, artist);
+        ListeningArchive.recordEvent(pinned ? "smart_download_pin" : "smart_download_unpin", videoId, null);
         if (pinned) {
             SmartDownloadTrack track = store.getTrack(videoId);
             if (track != null && !track.isCached && !track.isDownloading && !track.isExcluded) {
@@ -589,7 +592,10 @@ public final class SmartDownloadsManager {
     }
 
     public boolean toggleProtected(String videoId) {
-        return store.toggleProtected(videoId);
+        final boolean isProtected = store.toggleProtected(videoId);
+        ListeningArchive.recordEvent(
+                isProtected ? "smart_download_protect" : "smart_download_unprotect", videoId, null);
+        return isProtected;
     }
 
     public boolean isPinned(String videoId) {

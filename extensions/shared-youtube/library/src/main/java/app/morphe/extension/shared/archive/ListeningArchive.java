@@ -1,0 +1,430 @@
+package app.morphe.extension.shared.archive;
+
+import android.app.Activity;
+import android.app.Application;
+import android.content.ComponentCallbacks2;
+import android.content.Context;
+import android.content.res.Configuration;
+import android.media.MediaMetadata;
+import android.media.session.PlaybackState;
+import android.os.Bundle;
+import android.os.SystemClock;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+import app.morphe.extension.shared.Logger;
+import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.innertube.utils.AuthUtils;
+import app.morphe.extension.shared.patches.BaseVideoInformation;
+import app.morphe.extension.shared.patches.OfflineVideoExporter;
+import app.morphe.extension.shared.settings.SharedYouTubeSettings;
+
+import static app.morphe.extension.shared.StringRef.str;
+
+public final class ListeningArchive {
+    private static final String APP_PREFERENCES_NAME = "youtube";
+    private static final String APP_PREFERENCES_ACCOUNT_NAME_KEY = "user_account";
+    private static final String INCOGNITO_ACCOUNT_NAME = "INCOGNITO_ACCOUNT_NAME";
+    private static final String ACCOUNT_SIGNED_OUT = "signed_out";
+    private static final long SEEK_STATE_JUMP_MS = 2500L;
+
+    private static final PlaybackRanges ranges = new PlaybackRanges();
+    private static final ThreadPoolExecutor io = new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(128));
+    private static ArchiveStore store;
+    private static Object epoch;
+    private static String cachedAccountId = "";
+    private static String current = "", title = "", artist = "";
+    private static long duration;
+    private static Metadata metadata;
+    private static final AtomicLong generation = new AtomicLong();
+    private static final AtomicBoolean lifecycleRegistered = new AtomicBoolean();
+    private static final AtomicInteger startedActivities = new AtomicInteger();
+
+    // Debounces SQLite audio_tracks upserts so streaming segments don't hit SQLite repeatedly.
+    private static final Set<String> recordedAudioKeys = Collections.synchronizedSet(
+            Collections.newSetFromMap(new LinkedHashMap<>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > 256;
+                }
+            }));
+
+    // Tracks which videoIds were already checked against the offline cache this session.
+    private static final Set<String> offlineProbedVideos = ConcurrentHashMap.newKeySet();
+
+    private record Metadata(String id, String title, String artist, long received) {}
+
+    interface Operation {
+        void run(ArchiveStore db) throws Exception;
+    }
+
+    static void execute(boolean interactive, Operation operation) {
+        try {
+            io.execute(() -> {
+                try {
+                    if (store == null) store = new ArchiveStore(Utils.getContext());
+                    operation.run(store);
+                } catch (Exception ex) {
+                    Logger.printException(() -> "Listening archive operation failed", ex);
+                    if (interactive) notifyUser(false);
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ex) {
+            if (interactive) notifyUser(false);
+        }
+    }
+
+    static void notifyUser(boolean success) {
+        Utils.runOnMainThread(() -> Utils.showToastShort(str(success ? "morphe_archive_done" : "morphe_archive_error")));
+    }
+
+    static long currentGeneration() {
+        return generation.get();
+    }
+
+    static synchronized void clear() {
+        generation.incrementAndGet();
+        reset();
+        recordedAudioKeys.clear();
+        offlineProbedVideos.clear();
+        StreamAudioCapture.clear();
+        execute(true, db -> {
+            db.clear();
+            notifyUser(true);
+        });
+    }
+
+    private static void reset() {
+        ranges.reset();
+        metadata = null;
+        current = title = artist = "";
+        duration = 0;
+    }
+
+    static boolean enabled() {
+        return SharedYouTubeSettings.ARCHIVE_ENABLED.get() && !AuthUtils.isIncognito();
+    }
+
+    /**
+     * Pure helper formatting a privacy-safe account identifier (never includes OAuth tokens or cookies).
+     * Returns {@code null} in incognito mode so recording stays paused.
+     */
+    @Nullable
+    static String formatAccountId(@Nullable String accountName, @Nullable String pageId) {
+        if (INCOGNITO_ACCOUNT_NAME.equals(accountName)) {
+            return null;
+        }
+        String name = accountName == null ? "" : accountName.trim();
+        String page = pageId == null ? "" : pageId.trim();
+        if (!name.isEmpty() && !page.isEmpty()) {
+            return name + "#" + page;
+        }
+        if (!name.isEmpty()) {
+            return name;
+        }
+        if (!page.isEmpty()) {
+            return "page:" + page;
+        }
+        return ACCOUNT_SIGNED_OUT;
+    }
+
+    @Nullable
+    private static String resolveCurrentAccountId() {
+        try {
+            Context ctx = Utils.getContext();
+            String accountName = ctx == null ? null : ctx
+                    .getSharedPreferences(APP_PREFERENCES_NAME, Context.MODE_PRIVATE)
+                    .getString(APP_PREFERENCES_ACCOUNT_NAME_KEY, null);
+            return formatAccountId(accountName, AuthUtils.getPageId());
+        } catch (RuntimeException ex) {
+            return ACCOUNT_SIGNED_OUT;
+        }
+    }
+
+    static synchronized String currentAccountId() {
+        Object account = AuthUtils.getAccountEpoch();
+        if (account != epoch || cachedAccountId.isEmpty()) {
+            String resolved = resolveCurrentAccountId();
+            cachedAccountId = resolved == null ? "" : resolved;
+        }
+        return cachedAccountId;
+    }
+
+    private static void ensureLifecycleRegistered() {
+        if (!lifecycleRegistered.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            Context ctx = Utils.getContext();
+            if (ctx == null) {
+                lifecycleRegistered.set(false);
+                return;
+            }
+            Context appCtx = ctx.getApplicationContext();
+            if (!(appCtx instanceof Application app)) {
+                return;
+            }
+            app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+                @Override
+                public void onActivityCreated(@NonNull Activity a, @Nullable Bundle b) {}
+
+                @Override
+                public void onActivityStarted(@NonNull Activity a) {
+                    startedActivities.incrementAndGet();
+                }
+
+                @Override
+                public void onActivityResumed(@NonNull Activity a) {}
+
+                @Override
+                public void onActivityPaused(@NonNull Activity a) {}
+
+                @Override
+                public void onActivityStopped(@NonNull Activity a) {
+                    if (startedActivities.decrementAndGet() <= 0) {
+                        startedActivities.set(0);
+                        onAppBackground();
+                    }
+                }
+
+                @Override
+                public void onActivitySaveInstanceState(@NonNull Activity a, @NonNull Bundle out) {}
+
+                @Override
+                public void onActivityDestroyed(@NonNull Activity a) {}
+            });
+            app.registerComponentCallbacks(new ComponentCallbacks2() {
+                @Override
+                public void onTrimMemory(int level) {
+                    if (level == TRIM_MEMORY_UI_HIDDEN || level >= TRIM_MEMORY_BACKGROUND) {
+                        onAppBackground();
+                    }
+                }
+
+                @Override
+                public void onConfigurationChanged(@NonNull Configuration newConfig) {}
+
+                @Override
+                public void onLowMemory() {}
+            });
+        } catch (RuntimeException ex) {
+            Logger.printDebug(() -> "Archive lifecycle registration skipped: " + ex.getMessage());
+        }
+    }
+
+    public static synchronized boolean recording() {
+        Object account = AuthUtils.getAccountEpoch();
+        if (account != epoch) {
+            // Flush previous account's active range before switching accounts.
+            flushLocked(true, false);
+            reset();
+            epoch = account;
+            String resolved = resolveCurrentAccountId();
+            cachedAccountId = resolved == null ? "" : resolved;
+        }
+        if (!enabled() || cachedAccountId.isEmpty()) {
+            // Double-check account once in case prefs loaded after startup.
+            if (enabled() && cachedAccountId.isEmpty()) {
+                String resolved = resolveCurrentAccountId();
+                if (resolved != null) {
+                    cachedAccountId = resolved;
+                } else {
+                    flushLocked(true, false);
+                    reset();
+                    return false;
+                }
+            } else {
+                flushLocked(true, false);
+                reset();
+                return false;
+            }
+        }
+        ensureLifecycleRegistered();
+        return true;
+    }
+
+    private static String text(String value) {
+        return value == null ? "" : value.substring(0, Math.min(value.length(), 512));
+    }
+
+    public static synchronized void metadata(MediaMetadata data, String id) {
+        if (data == null || !recording()) return;
+        String mediaId = data.getString(MediaMetadata.METADATA_KEY_MEDIA_ID);
+        String resolvedId = BaseVideoInformation.isVideoId(mediaId) ? mediaId : id;
+        // Event-driven flush: track changed in MediaSession metadata.
+        if (BaseVideoInformation.isVideoId(resolvedId) && !current.isEmpty() && !resolvedId.equals(current)) {
+            flushLocked(true, false);
+        }
+        metadata = new Metadata(resolvedId,
+                text(data.getString(MediaMetadata.METADATA_KEY_TITLE)),
+                text(data.getString(MediaMetadata.METADATA_KEY_ARTIST)), SystemClock.elapsedRealtime());
+    }
+
+    /**
+     * Event-driven flush on MediaSession playback state transitions:
+     * pause, stop, session end, track skip, or seek.
+     */
+    public static synchronized void onPlaybackState(@Nullable PlaybackState state) {
+        if (state == null) {
+            flushLocked(true, true);
+            return;
+        }
+        int s = state.getState();
+        switch (s) {
+            case PlaybackState.STATE_PAUSED -> flushLocked(true, false);
+            case PlaybackState.STATE_STOPPED, PlaybackState.STATE_NONE, PlaybackState.STATE_ERROR ->
+                    flushLocked(true, true);
+            case PlaybackState.STATE_SKIPPING_TO_NEXT,
+                 PlaybackState.STATE_SKIPPING_TO_PREVIOUS,
+                 PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM,
+                 PlaybackState.STATE_FAST_FORWARDING,
+                 PlaybackState.STATE_REWINDING -> flushLocked(true, false);
+            case PlaybackState.STATE_BUFFERING, PlaybackState.STATE_PLAYING -> {
+                long statePos = state.getPosition();
+                if (ranges.isDirty() && statePos >= 0
+                        && Math.abs(statePos - ranges.lastPosition()) > SEEK_STATE_JUMP_MS) {
+                    flushLocked(true, false);
+                }
+            }
+            default -> {}
+        }
+    }
+
+    /**
+     * Event-driven flush when the app moves into the background.
+     * Keeps active span open if background audio continues playing, while durably checkpointing WAL.
+     */
+    public static synchronized void onAppBackground() {
+        flushLocked(false, true);
+    }
+
+    private static void flushLocked(boolean endSpan, boolean checkpointWal) {
+        PlaybackRanges.Range range = ranges.flush(endSpan);
+        if (range != null && enabled()) {
+            persist(range, cachedAccountId);
+        }
+        if (checkpointWal && enabled()) {
+            long version = generation.get();
+            execute(false, db -> {
+                if (version != generation.get()) return;
+                db.checkpointWal();
+                db.recordDailySampleIfNeeded(Utils.getContext(), StreamAudioCapture.getStore());
+            });
+        }
+    }
+
+    public static synchronized void tick(String video, long position, long length, String name, String channel) {
+        if (!recording() || !BaseVideoInformation.isVideoId(video) || position < 0) {
+            flushLocked(true, false);
+            reset();
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        PlaybackRanges.Range range = ranges.sample(video, position, now, System.currentTimeMillis());
+        if (range != null && !video.equals(range.video())) persist(range, cachedAccountId);
+        if (!video.equals(current)) {
+            current = video;
+            duration = 0;
+            title = artist = "";
+        }
+        if (length > 0 && length != duration) {
+            duration = length;
+            StreamAudioCapture.updateKnownDuration(video, length);
+        }
+        if (metadata != null && video.equals(metadata.id())) {
+            if (title.isEmpty()) title = metadata.title();
+            if (artist.isEmpty()) artist = metadata.artist();
+            metadata = null;
+        } else if (metadata != null && now - metadata.received() > 3000) {
+            metadata = null;
+        }
+        if (name != null && !name.isEmpty()) title = text(name);
+        if (channel != null && !channel.isEmpty()) artist = text(channel);
+        if (range != null && video.equals(range.video())) persist(range, cachedAccountId);
+    }
+
+    /**
+     * Read-only Smart Downloads -> Archive bridge: runs on the first persisted span (after any online
+     * stream has already staged its init segment and short-circuited {@code hasTrack()} in RAM).
+     */
+    private static void probeOfflineCacheBridge(ArchiveStore db, String videoId, String accountId, long version) {
+        if (version != generation.get() || !StreamAudioCapture.isEnabled()) return;
+        if (offlineProbedVideos.size() >= 256) offlineProbedVideos.clear();
+        if (!offlineProbedVideos.add(videoId)) return;
+        AudioSegmentStore audioStore = StreamAudioCapture.getStore();
+        if (audioStore != null && audioStore.hasTrack(videoId)) return;
+        OfflineVideoExporter.OfflineAudioInfo info = OfflineVideoExporter.getOfflineAudioInfo(videoId);
+        if (info != null && version == generation.get()) {
+            db.recordAudioTrack(videoId, info.itag(), info.container(),
+                    ArchiveStore.SOURCE_OFFLINE_CACHE, accountId, info.length());
+        }
+    }
+
+    static void onAudioStaged(long version, String videoId, int itag, String container) {
+        if (version != generation.get() || !enabled()) return;
+        String key = videoId + ":" + itag;
+        if (!recordedAudioKeys.add(key)) {
+            return;
+        }
+        String accountId = currentAccountId();
+        execute(false, db -> {
+            if (version == generation.get() && enabled()) {
+                db.recordAudioTrack(videoId, itag, container, ArchiveStore.SOURCE_STREAM, accountId, 0L);
+            }
+        });
+    }
+
+    /**
+     * Records an opportunistic user or system event (e.g. Smart Downloads pin/protect/exclude).
+     * No-op when recording is disabled or in Incognito mode.
+     */
+    public static void recordEvent(String kind, @Nullable String videoId, @Nullable String payload) {
+        if (kind == null || kind.isEmpty() || !enabled()) return;
+        long ts = System.currentTimeMillis();
+        long version = generation.get();
+        String accountId = currentAccountId();
+        String safeVideo = videoId == null ? "" : videoId;
+        String safePayload = payload == null ? "" : payload;
+        execute(false, db -> {
+            if (version == generation.get() && enabled()) {
+                db.recordEvent(ts, kind, safeVideo, safePayload, accountId);
+            }
+        });
+    }
+
+    private static void persist(PlaybackRanges.Range range, String accountId) {
+        String t = title, a = artist;
+        long d = duration, version = generation.get();
+        execute(false, db -> {
+            if (version != generation.get()) return;
+            db.save(range, t, a, d, accountId);
+            probeOfflineCacheBridge(db, range.video(), accountId, version);
+            db.recordDailySampleIfNeeded(Utils.getContext(), StreamAudioCapture.getStore());
+            if (SharedYouTubeSettings.ARCHIVE_ART.get()) Artwork.schedule(db, version);
+        });
+    }
+
+    static synchronized void received(long version, String id, byte[] jpeg) {
+        if (version == generation.get() && enabled() && SharedYouTubeSettings.ARCHIVE_ART.get()) {
+            execute(false, db -> {
+                if (version == generation.get() && enabled()) {
+                    db.artwork(id, jpeg);
+                }
+            });
+        }
+    }
+}

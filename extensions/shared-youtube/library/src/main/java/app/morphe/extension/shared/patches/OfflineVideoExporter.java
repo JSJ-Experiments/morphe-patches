@@ -239,10 +239,134 @@ public final class OfflineVideoExporter {
     }
 
     /**
+     * Read-only descriptor of an offline-cached audio stream (e.g. from Morphe Smart Downloads).
+     */
+    public record OfflineAudioInfo(String videoId, int itag, long length, String container) {
+    }
+
+    /**
      * @return If the video is fully saved and can be exported.
      */
     public static boolean isExportable(String videoId) {
         return getSavedVideo(videoId) != null;
+    }
+
+    /**
+     * Read-only lookup for an offline-cached audio stream of {@code videoId}.
+     * Queries only stream metadata (skips player_response protobuf parsing) and never mutates
+     * YouTube's offline databases or Smart Downloads state.
+     */
+    @Nullable
+    public static OfflineAudioInfo getOfflineAudioInfo(String videoId) {
+        try {
+            List<File> databases = getDatabases();
+            if (databases.isEmpty()) {
+                return null;
+            }
+            for (File database : databases) {
+                try (SQLiteDatabase db = SQLiteDatabase.openDatabase(
+                        database.getPath(), null, SQLiteDatabase.OPEN_READONLY)) {
+                    List<SavedStream> streams = getSavedStreams(db, videoId);
+                    if (streams == null) continue;
+                    SavedStream audio = findAudioStream(streams, -1);
+                    if (audio == null) continue;
+                    String container = app.morphe.extension.shared.archive.AudioItags.containerForItag(audio.itag());
+                    if (container != null) {
+                        return new OfflineAudioInfo(videoId, audio.itag(), audio.length(), container);
+                    }
+                }
+            }
+            return null;
+        } catch (Exception ex) {
+            Logger.printDebug(() -> "getOfflineAudioInfo failed for " + videoId + ": " + ex.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Opens, decrypts, and DRM-verifies an offline-cached audio stream before invoking {@code consumer},
+     * ensuring callers (such as ZIP export) never create empty or DRM-encrypted entries.
+     */
+    public static boolean exportOfflineAudio(
+            String videoId,
+            int preferredItag,
+            app.morphe.extension.shared.archive.AudioSegmentStore.StreamConsumer consumer
+    ) throws IOException {
+        SavedStream audio = findOfflineAudioStream(videoId, preferredItag);
+        if (audio == null) {
+            return false;
+        }
+        String container = app.morphe.extension.shared.archive.AudioItags.containerForItag(audio.itag());
+        if (container == null) {
+            return false;
+        }
+        try (StreamSource source = openStream(getKey(), videoId, audio)) {
+            byte[] firstBlock = new byte[COPY_BUFFER_SIZE];
+            int firstRead = source.readAt(0, firstBlock, 0, firstBlock.length);
+            if (firstRead <= 0) {
+                return false;
+            }
+            if (app.morphe.extension.shared.archive.DrmDetector.isEncryptedInitSegment(
+                    firstBlock, 0, firstRead, container)) {
+                return false;
+            }
+            consumer.accept(container, destination -> {
+                destination.write(firstBlock, 0, firstRead);
+                long position = firstRead;
+                int read;
+                while ((read = source.readAt(position, firstBlock, 0, firstBlock.length)) > 0) {
+                    destination.write(firstBlock, 0, read);
+                    position += read;
+                }
+                destination.flush();
+            });
+            return true;
+        } catch (IOException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IOException("Could not read offline audio for " + videoId, ex);
+        }
+    }
+
+    /**
+     * Streams the decrypted, DRM-verified offline-cached audio of {@code videoId} straight to
+     * {@code destination} without duplicating it on disk or mutating YouTube's offline cache.
+     */
+    public static boolean copyOfflineAudio(String videoId, int preferredItag, OutputStream destination)
+            throws IOException {
+        return exportOfflineAudio(videoId, preferredItag, (container, writer) -> writer.writeTo(destination));
+    }
+
+    @Nullable
+    private static SavedStream findOfflineAudioStream(String videoId, int preferredItag) {
+        for (File database : getDatabases()) {
+            try (SQLiteDatabase db = SQLiteDatabase.openDatabase(
+                    database.getPath(), null, SQLiteDatabase.OPEN_READONLY)) {
+                List<SavedStream> streams = getSavedStreams(db, videoId);
+                if (streams != null) {
+                    SavedStream audio = findAudioStream(streams, preferredItag);
+                    if (audio != null) return audio;
+                }
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    private static SavedStream findAudioStream(List<SavedStream> streams, int preferredItag) {
+        SavedStream best = null;
+        for (SavedStream stream : streams) {
+            if (!app.morphe.extension.shared.archive.AudioItags.isAudioItag(stream.itag())) {
+                continue;
+            }
+            if (preferredItag > 0 && stream.itag() == preferredItag) {
+                return stream;
+            }
+            if (best == null || stream.length() > best.length()) {
+                best = stream;
+            }
+        }
+        return best;
     }
 
     /**

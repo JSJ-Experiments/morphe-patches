@@ -43,6 +43,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.archive.AudioItags;
+import app.morphe.extension.shared.archive.StreamAudioCapture;
 import app.morphe.extension.shared.innertube.PlayerResponseOuterClass.AndroidMedialibConfig;
 import app.morphe.extension.shared.innertube.PlayerResponseOuterClass.ExoPlayerConfig;
 import app.morphe.extension.shared.innertube.PlayerResponseOuterClass.Format;
@@ -938,6 +940,14 @@ public class StreamingDataRequest {
                 responseBuilder.setStreamingData(responseBuilder.getStreamingData().toBuilder()
                         .setServerAbrStreamingUrl(siteSession.serverAbrStreamingUrl));
                 WebsiteStream.onStreams(videoId, clientType, siteSession);
+            }
+
+            if (!clientType.requireSABR && StreamAudioCapture.isEnabled()) {
+                for (Format format : responseBuilder.getStreamingData().getAdaptiveFormatsList()) {
+                    if (AudioItags.isAudioItag(format.getItag())) {
+                        StreamAudioCapture.registerStreamUrl(format.getUrl(), videoId);
+                    }
+                }
             }
 
             byte[] streamingDataBuffer = responseBuilder.build().toByteArray();

@@ -634,4 +634,33 @@ The ID of the video you watch is sent to the Return YouTube Dislike API, and you
     <string name="morphe_discord_rpc_show_timestamps_title">Show timestamps</string>
     <string name="morphe_discord_rpc_state_template_title">Second line</string>
     <string name="morphe_discord_rpc_templates_category_title">Text</string>
+    <!-- interaction.archive.listeningArchivePatch -->
+    <string name="morphe_archive_screen_title">Listening archive</string>
+    <string name="morphe_archive_screen_summary">Find past plays and save their details and artwork</string>
+    <string name="morphe_archive_enabled_title">Remember playback on this device</string>
+    <string name="morphe_archive_enabled_summary">Save playback ranges across accounts in this app until cleared. Turn off to pause recording</string>
+    <string name="morphe_archive_dashboard_title">Storage dashboard</string>
+    <string name="morphe_archive_dashboard_summary">View storage breakdown, offload status, growth rates and remaining capacity</string>
+    <string name="morphe_archive_refresh">Refresh</string>
+    <string name="morphe_archive_recent_title">Find a past play</string>
+    <string name="morphe_archive_recent_summary">Search titles, artists or video IDs and reopen a result</string>
+    <string name="morphe_archive_audio_title">Save streamed audio passively</string>
+    <string name="morphe_archive_audio_summary">Reuse audio already streamed during playback without extra downloads. Reads Smart Downloads cache when available</string>
+    <string name="morphe_archive_audio_max_mb_title">Audio staging cache limit (MB)</string>
+    <string name="morphe_archive_audio_max_mb_summary">Megabytes, from 16 to 4096. Oldest tracks are evicted first</string>
+    <string name="morphe_archive_art_title">Smart thumbnail downloads</string>
+    <string name="morphe_archive_art_summary">While recording, fetch covers for up to 200 recent items over unmetered Wi-Fi</string>
+    <string name="morphe_archive_max_minutes_title">Maximum duration for capture</string>
+    <string name="morphe_archive_max_minutes_summary">Minutes, from 0 (unlimited) to 1440. Longer plays still appear in history</string>
+    <string name="morphe_archive_charging_title">Only while charging</string>
+    <string name="morphe_archive_charging_summary">Wait for a charger before downloading artwork</string>
+    <string name="morphe_archive_min_battery_title">Minimum battery for artwork</string>
+    <string name="morphe_archive_min_battery_summary">Battery percentage, from 0 to 100. Ignored while charging</string>
+    <string name="morphe_archive_export_title">Export archive</string>
+    <string name="morphe_archive_export_summary">Save a ZIP of private listening history and thumbnails in a folder you choose</string>
+    <string name="morphe_archive_clear_title">Clear listening archive</string>
+    <string name="morphe_archive_clear_summary">Delete all recorded ranges and artwork in this app. Exported files will remain</string>
+    <string name="morphe_archive_empty">No matching plays yet</string>
+    <string name="morphe_archive_error">Unable to complete the archive operation</string>
+    <string name="morphe_archive_done">Archive operation complete</string>
 </resources>

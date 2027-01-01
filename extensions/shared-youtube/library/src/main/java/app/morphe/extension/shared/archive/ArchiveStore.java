@@ -1,0 +1,408 @@
+package app.morphe.extension.shared.archive;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.net.Uri;
+import android.os.StatFs;
+
+import androidx.annotation.Nullable;
+
+import org.json.JSONObject;
+
+import java.io.BufferedOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+import app.morphe.extension.shared.Logger;
+import app.morphe.extension.shared.patches.OfflineVideoExporter;
+import app.morphe.extension.shared.utils.DocumentTree;
+
+/** Confined to one background thread. No history in Android cloud backups. */
+final class ArchiveStore {
+    static final String SOURCE_STREAM = "stream";
+    static final String SOURCE_OFFLINE_CACHE = "offline_cache";
+    private static final String DB_NAME = "listening-v1.db";
+    private static final String META_LAST_SYNC_UTC_MS = "last_sync_utc_ms";
+
+    private final SQLiteDatabase db;
+    private final File dbFile;
+    private long lastSampledDayEpoch = -1;
+
+    ArchiveStore(Context context) {
+        dbFile = new File(context.getNoBackupFilesDir(), DB_NAME);
+        db = SQLiteDatabase.openOrCreateDatabase(dbFile, null);
+        db.enableWriteAheadLogging();
+        db.execSQL("CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,title TEXT,artist TEXT," +
+                "duration INTEGER,last_seen INTEGER,retry INTEGER DEFAULT 0)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS spans(video TEXT,started INTEGER,from_ms INTEGER," +
+                "to_ms INTEGER,elapsed INTEGER,account_id TEXT NOT NULL DEFAULT '',synced INTEGER NOT NULL DEFAULT 0," +
+                "PRIMARY KEY(video,started,from_ms))");
+        db.execSQL("CREATE INDEX IF NOT EXISTS by_time ON spans(started DESC)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS by_recent ON media(last_seen DESC)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS art(id TEXT PRIMARY KEY,jpeg BLOB,synced INTEGER NOT NULL DEFAULT 0)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS audio_tracks(video TEXT,itag INTEGER,container TEXT," +
+                "source TEXT,updated_ms INTEGER,account_id TEXT NOT NULL DEFAULT ''," +
+                "synced INTEGER NOT NULL DEFAULT 0,bytes INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(video,itag))");
+        db.execSQL("CREATE INDEX IF NOT EXISTS by_audio_updated ON audio_tracks(updated_ms DESC)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT," +
+                "ts INTEGER,kind TEXT,video TEXT,payload TEXT,account_id TEXT NOT NULL DEFAULT ''," +
+                "synced INTEGER NOT NULL DEFAULT 0)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS by_event_ts ON events(ts DESC)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS storage_samples(day_epoch INTEGER PRIMARY KEY," +
+                "total_bytes INTEGER,db_bytes INTEGER,audio_bytes INTEGER,art_bytes INTEGER,recorded_ms INTEGER)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS sync_meta(key TEXT PRIMARY KEY,value TEXT)");
+
+        // Seamless forward migrations for pre-existing databases.
+        ensureColumn("spans", "account_id", "TEXT NOT NULL DEFAULT ''");
+        ensureColumn("spans", "synced", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn("art", "synced", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn("audio_tracks", "account_id", "TEXT NOT NULL DEFAULT ''");
+        ensureColumn("audio_tracks", "synced", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn("audio_tracks", "bytes", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn("events", "account_id", "TEXT NOT NULL DEFAULT ''");
+        ensureColumn("events", "synced", "INTEGER NOT NULL DEFAULT 0");
+    }
+
+    private void ensureColumn(String table, String column, String definition) {
+        try (Cursor c = db.rawQuery("PRAGMA table_info(" + table + ")", null)) {
+            while (c.moveToNext()) {
+                if (column.equalsIgnoreCase(c.getString(1))) {
+                    return;
+                }
+            }
+        }
+        db.execSQL("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
+    }
+
+    void save(PlaybackRanges.Range r, String title, String artist, long duration, String accountId) {
+        String safeAccount = accountId == null ? "" : accountId;
+        db.beginTransaction();
+        try {
+            db.execSQL("INSERT OR IGNORE INTO media(id) VALUES(?)", new Object[]{r.video()});
+            db.execSQL("UPDATE media SET title=coalesce(nullif(?,''),title)," +
+                    "artist=coalesce(nullif(?,''),artist),duration=coalesce(nullif(?,0),duration)," +
+                    "last_seen=? WHERE id=?", new Object[]{title, artist, duration, r.started(), r.video()});
+            db.execSQL("INSERT OR REPLACE INTO spans(video,started,from_ms,to_ms,elapsed,account_id,synced) " +
+                            "VALUES(?,?,?,?,?,?,0)",
+                    new Object[]{r.video(), r.started(), r.from(), r.to(), r.elapsed(), safeAccount});
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    void recordAudioTrack(String videoId, int itag, String container, String source, String accountId, long bytes) {
+        String safeAccount = accountId == null ? "" : accountId;
+        db.execSQL("INSERT OR REPLACE INTO audio_tracks(video,itag,container,source,updated_ms,account_id,synced,bytes) " +
+                        "VALUES(?,?,?,?,?,?,0,?)",
+                new Object[]{videoId, itag, container, source, System.currentTimeMillis(), safeAccount, bytes});
+    }
+
+    void recordEvent(long ts, String kind, String videoId, String payload, String accountId) {
+        String safeAccount = accountId == null ? "" : accountId;
+        db.execSQL("INSERT INTO events(ts,kind,video,payload,account_id,synced) VALUES(?,?,?,?,?,0)",
+                new Object[]{ts, kind, videoId, payload, safeAccount});
+    }
+
+    void recordSyncSuccess(long utcMs) {
+        db.execSQL("INSERT OR REPLACE INTO sync_meta(key,value) VALUES(?,?)",
+                new Object[]{META_LAST_SYNC_UTC_MS, Long.toString(utcMs)});
+    }
+
+    void checkpointWal() {
+        try (Cursor ignored = db.rawQuery("PRAGMA wal_checkpoint(PASSIVE)", null)) {
+            // Drain WAL frames cleanly on background / session end.
+        } catch (RuntimeException ex) {
+            Logger.printDebug(() -> "Archive WAL checkpoint skipped: " + ex.getMessage());
+        }
+    }
+
+    void recordDailySampleIfNeeded(@Nullable Context context, @Nullable AudioSegmentStore audioStore) {
+        long now = System.currentTimeMillis();
+        long dayEpoch = now / StorageMetrics.MS_PER_DAY;
+        if (dayEpoch == lastSampledDayEpoch) {
+            return;
+        }
+        lastSampledDayEpoch = dayEpoch;
+        long dbBytes = computeDbDiskBytes();
+        long artBytes = queryLong("SELECT COALESCE(SUM(LENGTH(jpeg)), 0) FROM art");
+        long audioBytes = audioStore == null ? 0L : audioStore.getStats().totalBytes();
+        long totalBytes = dbBytes + audioBytes;
+        db.execSQL("INSERT OR REPLACE INTO storage_samples(day_epoch,total_bytes,db_bytes,audio_bytes,art_bytes,recorded_ms) " +
+                        "VALUES(?,?,?,?,?,?)",
+                new Object[]{dayEpoch, totalBytes, dbBytes, audioBytes, artBytes, now});
+        // Keep up to 90 days of daily growth samples.
+        db.execSQL("DELETE FROM storage_samples WHERE day_epoch < ?", new Object[]{dayEpoch - 90});
+    }
+
+    StorageMetrics.Snapshot collectStorageSnapshot(Context context, @Nullable AudioSegmentStore audioStore) {
+        long now = System.currentTimeMillis();
+        long dbBytes = computeDbDiskBytes();
+        long thumbnailBytes = queryLong("SELECT COALESCE(SUM(LENGTH(jpeg)), 0) FROM art");
+        int thumbnailCount = (int) queryLong("SELECT COUNT(*) FROM art");
+        long syncedThumbBytes = queryLong("SELECT COALESCE(SUM(LENGTH(jpeg)), 0) FROM art WHERE synced=1");
+
+        int mediaCount = (int) queryLong("SELECT COUNT(*) FROM media");
+        int spanCount = (int) queryLong("SELECT COUNT(*) FROM spans");
+        int syncedSpanCount = (int) queryLong("SELECT COUNT(*) FROM spans WHERE synced=1");
+        int unsyncedSpanCount = Math.max(0, spanCount - syncedSpanCount);
+        int eventCount = (int) queryLong("SELECT COUNT(*) FROM events");
+        int offlineRefCount = (int) queryLong("SELECT COUNT(DISTINCT video) FROM audio_tracks WHERE source=?",
+                SOURCE_OFFLINE_CACHE);
+        int accountCount = (int) queryLong(
+                "SELECT COUNT(DISTINCT account_id) FROM spans WHERE account_id != ''");
+
+        AudioSegmentStore.StoreStats audioStats = audioStore == null
+                ? new AudioSegmentStore.StoreStats(0, 0L, 0, 0L, 0L)
+                : audioStore.getStats();
+        long audioStagingBytes = audioStats.totalBytes();
+        int audioTrackCount = audioStats.trackCount();
+        int syncedTrackCount = audioStats.ackedTrackCount();
+        int unsyncedTrackCount = Math.max(0, audioTrackCount - syncedTrackCount);
+        long syncedAudioBytes = audioStats.ackedBytes();
+
+        long metaDbBytes = Math.max(0L, dbBytes - thumbnailBytes);
+        long syncedMetaBytes = spanCount > 0 ? (metaDbBytes * syncedSpanCount) / spanCount : 0L;
+        long syncedBytes = syncedAudioBytes + syncedThumbBytes + syncedMetaBytes;
+        long totalBytes = dbBytes + audioStagingBytes;
+        long unsyncedBytes = Math.max(0L, totalBytes - syncedBytes);
+
+        long earliestSpanMs = queryLong("SELECT COALESCE(MIN(started), 0) FROM spans");
+        long firstActivityMs = earliestSpanMs;
+        if (audioStats.oldestTrackMs() > 0 && (firstActivityMs == 0L || audioStats.oldestTrackMs() < firstActivityMs)) {
+            firstActivityMs = audioStats.oldestTrackMs();
+        }
+
+        long lastSyncUtcMs = readMetaLong(META_LAST_SYNC_UTC_MS);
+        long deviceAvailBytes = 0L;
+        try {
+            deviceAvailBytes = new StatFs(context.getNoBackupFilesDir().getPath()).getAvailableBytes();
+        } catch (RuntimeException ignored) {
+        }
+
+        List<StorageMetrics.DailySample> samples = new ArrayList<>();
+        try (Cursor c = db.rawQuery(
+                "SELECT day_epoch,total_bytes,audio_bytes,recorded_ms FROM storage_samples ORDER BY day_epoch ASC",
+                null)) {
+            while (c.moveToNext()) {
+                samples.add(new StorageMetrics.DailySample(c.getLong(0), c.getLong(1), c.getLong(2), c.getLong(3)));
+            }
+        }
+
+        return new StorageMetrics.Snapshot(
+                dbBytes,
+                thumbnailBytes,
+                thumbnailCount,
+                audioStagingBytes,
+                audioTrackCount,
+                offlineRefCount,
+                mediaCount,
+                spanCount,
+                eventCount,
+                accountCount,
+                syncedBytes,
+                unsyncedBytes,
+                syncedTrackCount,
+                unsyncedTrackCount,
+                syncedSpanCount,
+                unsyncedSpanCount,
+                StreamAudioCapture.getMaxQuotaBytes(),
+                deviceAvailBytes,
+                firstActivityMs,
+                lastSyncUtcMs,
+                now,
+                samples
+        );
+    }
+
+    private long computeDbDiskBytes() {
+        long size = fileLength(dbFile);
+        size += fileLength(new File(dbFile.getPath() + "-wal"));
+        size += fileLength(new File(dbFile.getPath() + "-shm"));
+        return size;
+    }
+
+    private static long fileLength(File f) {
+        return f.isFile() ? f.length() : 0L;
+    }
+
+    private long queryLong(String sql, String... args) {
+        try (Cursor c = db.rawQuery(sql, args.length == 0 ? null : args)) {
+            return c.moveToFirst() ? c.getLong(0) : 0L;
+        }
+    }
+
+    private long readMetaLong(String key) {
+        try (Cursor c = db.rawQuery("SELECT value FROM sync_meta WHERE key=?", new String[]{key})) {
+            if (c.moveToFirst() && !c.isNull(0)) {
+                return Long.parseLong(c.getString(0));
+            }
+        } catch (NumberFormatException ignored) {
+        }
+        return 0L;
+    }
+
+    record Item(String id, String label, long lastSeen, long playedMs, byte[] thumbnail) {}
+
+    ArrayList<Item> recent(String query) {
+        ArrayList<Item> result = new ArrayList<>();
+        String pattern = "%" + query + "%";
+        try (Cursor c = db.rawQuery("SELECT m.id,title,artist,last_seen,(SELECT sum(elapsed) FROM spans WHERE video=m.id),jpeg " +
+                "FROM media m LEFT JOIN art ON art.id=m.id WHERE title LIKE ? OR artist LIKE ? OR m.id LIKE ? ORDER BY last_seen DESC LIMIT 100",
+                new String[]{pattern, pattern, pattern})) {
+            while (c.moveToNext()) {
+                String label = c.isNull(1) ? c.getString(0) : c.getString(1);
+                if (!c.isNull(2)) label += " — " + c.getString(2);
+                result.add(new Item(c.getString(0), label, c.getLong(3), c.getLong(4), c.getBlob(5)));
+            }
+        }
+        return result;
+    }
+
+    // The newest 200 items are eligible. No repeated downloads of evicted artwork.
+    String nextArtwork(long maxDuration, long now) {
+        try (Cursor c = db.rawQuery("SELECT id FROM (SELECT id,duration,retry,last_seen FROM media ORDER BY last_seen DESC LIMIT 200) " +
+                "WHERE duration>0 AND duration<=CAST(? AS INTEGER) AND retry<=CAST(? AS INTEGER) AND id NOT IN (SELECT id FROM art) ORDER BY last_seen DESC LIMIT 1",
+                new String[]{Long.toString(maxDuration), Long.toString(now)})) {
+            return c.moveToFirst() ? c.getString(0) : null;
+        }
+    }
+
+    void defer(String id) {
+        db.execSQL("UPDATE media SET retry=? WHERE id=?", new Object[]{System.currentTimeMillis() + 3600000, id});
+    }
+
+    void artwork(String id, byte[] image) {
+        ContentValues values = new ContentValues();
+        values.put("id", id);
+        values.put("jpeg", image);
+        values.put("synced", 0);
+        db.insertWithOnConflict("art", null, values, SQLiteDatabase.CONFLICT_REPLACE);
+        db.execSQL("DELETE FROM art WHERE id NOT IN (SELECT id FROM media ORDER BY last_seen DESC LIMIT 200)");
+    }
+
+    void clear() {
+        lastSampledDayEpoch = -1;
+        db.beginTransaction();
+        try {
+            for (String table : new String[]{"spans", "media", "art", "audio_tracks", "events", "storage_samples"}) {
+                db.delete(table, null, null);
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+        checkpointWal();
+    }
+
+    void export(Context context, Uri tree) throws Exception {
+        String app = context.getPackageName();
+        Uri file = DocumentTree.createFile(tree.toString(), null,
+                app + "-" + System.currentTimeMillis() + ".zip", "application/zip");
+        OutputStream stream = context.getContentResolver().openOutputStream(file);
+        if (stream == null) throw new IOException("Cannot open archive");
+        try (ZipOutputStream zip = new ZipOutputStream(new BufferedOutputStream(stream))) {
+            zip.putNextEntry(new ZipEntry("history.jsonl"));
+            try (Cursor c = db.rawQuery("SELECT video,started,from_ms,to_ms,elapsed,title,artist,duration,account_id " +
+                    "FROM spans JOIN media ON video=id ORDER BY started", null)) {
+                while (c.moveToNext()) {
+                    JSONObject row = new JSONObject().put("app", app).put("video", c.getString(0))
+                            .put("startedUtcMs", c.getLong(1)).put("fromMs", c.getLong(2))
+                            .put("toMs", c.getLong(3)).put("elapsedMs", c.getLong(4))
+                            .put("title", c.getString(5)).put("artist", c.getString(6))
+                            .put("durationMs", c.getLong(7)).put("account", c.getString(8));
+                    zip.write((row + "\n").getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            zip.closeEntry();
+
+            zip.putNextEntry(new ZipEntry("events.jsonl"));
+            try (Cursor c = db.rawQuery("SELECT ts,kind,video,payload,account_id FROM events ORDER BY ts", null)) {
+                while (c.moveToNext()) {
+                    JSONObject row = new JSONObject().put("app", app).put("tsUtcMs", c.getLong(0))
+                            .put("kind", c.getString(1)).put("video", c.getString(2))
+                            .put("payload", c.getString(3)).put("account", c.getString(4));
+                    zip.write((row + "\n").getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            zip.closeEntry();
+
+            // Store already-compressed artwork & audio uncompressed (level 0).
+            zip.setLevel(0);
+            try (Cursor c = db.rawQuery("SELECT id,jpeg FROM art", null)) {
+                while (c.moveToNext()) {
+                    zip.putNextEntry(new ZipEntry("art/" + c.getString(0) + ".jpg"));
+                    zip.write(c.getBlob(1));
+                    zip.closeEntry();
+                }
+            }
+
+            exportAudioEntries(zip);
+        }
+    }
+
+    private void exportAudioEntries(ZipOutputStream zip) {
+        Set<String> exportedVideos = new LinkedHashSet<>();
+
+        // 1. Export best passively captured track per videoId (validates before opening ZIP entry).
+        AudioSegmentStore audioStore = StreamAudioCapture.getStore();
+        if (audioStore != null) {
+            for (AudioSegmentStore.TrackSummary track : audioStore.listBestTracksFast()) {
+                if (exportedVideos.contains(track.videoId())) continue;
+                try {
+                    boolean exported = audioStore.exportTrack(track.videoId(), track.itag(), (container, writer) -> {
+                        zip.putNextEntry(new ZipEntry("audio/" + track.videoId() + "." + container));
+                        try {
+                            writer.writeTo(zip);
+                        } finally {
+                            zip.closeEntry();
+                        }
+                    });
+                    if (exported) {
+                        exportedVideos.add(track.videoId());
+                    }
+                } catch (IOException ex) {
+                    Logger.printDebug(() -> "Skipping staged audio export for " + track.videoId() + ": " + ex.getMessage());
+                }
+            }
+        }
+
+        // 2. Read-only Smart Downloads offline cache bridge for tracks not already in AudioSegmentStore.
+        try (Cursor c = db.rawQuery(
+                "SELECT DISTINCT video FROM audio_tracks WHERE source = ? ORDER BY updated_ms DESC",
+                new String[]{SOURCE_OFFLINE_CACHE})) {
+            while (c.moveToNext()) {
+                String videoId = c.getString(0);
+                if (exportedVideos.contains(videoId)) continue;
+                OfflineVideoExporter.OfflineAudioInfo info = OfflineVideoExporter.getOfflineAudioInfo(videoId);
+                if (info == null) continue;
+                try {
+                    boolean exported = OfflineVideoExporter.exportOfflineAudio(
+                            videoId, info.itag(), (container, writer) -> {
+                                zip.putNextEntry(new ZipEntry("audio/" + videoId + "." + container));
+                                try {
+                                    writer.writeTo(zip);
+                                } finally {
+                                    zip.closeEntry();
+                                }
+                            });
+                    if (exported) {
+                        exportedVideos.add(videoId);
+                    }
+                } catch (IOException ex) {
+                    Logger.printDebug(() -> "Skipping offline audio export for " + videoId + ": " + ex.getMessage());
+                }
+            }
+        }
+    }
+}

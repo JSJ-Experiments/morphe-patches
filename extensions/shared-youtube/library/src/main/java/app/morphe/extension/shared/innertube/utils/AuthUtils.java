@@ -66,6 +66,10 @@ public class AuthUtils {
         accountEpoch = new Object();
     }
 
+    public static synchronized String getPageId() {
+        return pageId;
+    }
+
     public static boolean isIncognito() {
         return incognitoStatus;
     }
