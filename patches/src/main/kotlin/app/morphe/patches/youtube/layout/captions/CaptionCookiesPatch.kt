@@ -53,6 +53,8 @@ internal val captionCookiesPatch = patch(
                     parameters = parameters,
                     returnType = nativeBuilder.returnType,
                     smali = $$"""
+                            invoke-static { p1, p2 }, Lapp/morphe/extension/shared/archive/ArchiveResponse;->wrap(Ljava/lang/String;Lorg/chromium/net/UrlRequest$Callback;)Lorg/chromium/net/UrlRequest$Callback;
+                            move-result-object p2
                             invoke-virtual { p0, p1, p2, p3 }, $$nativeBuilder
                             move-result-object v2
                             invoke-static { p1 }, $$EXTENSION_CLASS->getCookiesForRequest(Ljava/lang/String;)Ljava/lang/String;

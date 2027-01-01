@@ -25,6 +25,7 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
 
     private StreamNetwork(ConnectivityManager manager) { this.manager = manager; }
 
+    private boolean assetNetwork;
     private Network previous;
     private final Object registration = new Object();
     private int changes;
@@ -47,7 +48,7 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
 
     /** Called only by the sampler worker, never by the network read hook. */
     @SuppressLint("MissingPermission")
-    static void register() {
+    static synchronized void register() {
         if (registered != null) return;
         try {
             ConnectivityManager manager = Utils.getContext().getSystemService(ConnectivityManager.class);
@@ -60,7 +61,7 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
         }
     }
 
-    static void unregister() {
+    static synchronized void unregister() {
         StreamNetwork observer = registered;
         if (observer == null) return;
         registered = null;
@@ -76,6 +77,10 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
     @SuppressLint("MissingPermission")
     @Override public synchronized void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
         if (!active) return;
+        boolean ready=caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+        if (ready && !assetNetwork) TextArchive.reconnected();
+        assetNetwork=ready;
         if (!StreamAudioCapture.isEnabled()) {
             current = null;
             previous = null;
@@ -117,6 +122,7 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
 
     @Override public synchronized void onLost(Network network) {
         if (!active) return;
+        assetNetwork=false;
         if (network.equals(previous)) {
             current = null;
             previous = null;

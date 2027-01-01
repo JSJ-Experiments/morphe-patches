@@ -41,6 +41,7 @@ import static app.morphe.extension.shared.StringRef.str;
 public final class ArchivePreference extends Preference {
     public ArchivePreference(Context context, AttributeSet attrs) {
         super(context, attrs);
+        ListeningArchive.activate();
         setPersistent(false);
     }
 

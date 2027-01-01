@@ -3,6 +3,8 @@ package app.morphe.extension.shared.archive;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -13,6 +15,16 @@ import java.util.List;
 final class ArchiveText {
     record Track(String id, String language, boolean automatic, String url, boolean selected) {}
     record Cue(long start, long duration, String text) {}
+
+    static void append(ByteArrayOutputStream output,ByteBuffer data,int start) {
+        int size=data.position()-start;
+        if (start<0 || size<0 || size>1024*1024-output.size()) throw new IllegalArgumentException();
+        ByteBuffer copy=data.duplicate();
+        copy.position(start);
+        byte[] buffer=new byte[size];
+        copy.get(buffer);
+        output.write(buffer,0,size);
+    }
 
     static String clean(String value,int limit) {
         if (value == null || value.isEmpty()) return "";
@@ -113,8 +125,7 @@ final class ArchiveText {
         JSONArray audio=c.optJSONArray("audioTracks");
         JSONObject selected=audio==null?null:audio.optJSONObject(c.optInt("defaultAudioTrackIndex",0));
         int index=selected==null?-1:selected.optInt("defaultCaptionTrackIndex",-1);
-        if (index<0 && selected!=null && selected.optJSONArray("captionTrackIndices")!=null)
-            index=selected.optJSONArray("captionTrackIndices").optInt(0,-1);
+        // A list of available tracks is not evidence that YouTube chose its first item.
         var seen=new LinkedHashMap<String,Track>();
         for (int i=0;i<Math.min(tracks.length(),64);i++) {
             JSONObject t=tracks.optJSONObject(i);

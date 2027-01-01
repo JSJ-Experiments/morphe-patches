@@ -1,5 +1,7 @@
 package app.morphe.patches.youtube.interaction.archive
 
+import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
+import app.morphe.patches.youtube.shared.YouTubeActivityOnCreateFingerprint
 import app.morphe.patcher.patch.patch
 import app.morphe.patches.shared.interaction.archive.listeningArchivePatch
 import app.morphe.patches.shared.misc.mediasession.addSetMetadataHook
@@ -29,6 +31,9 @@ private val archiveHooks = patch {
         mediaRequestPatch
     )
     execute {
+        YouTubeActivityOnCreateFingerprint.method.addInstruction(
+            0, "invoke-static { p0 }, Lapp/morphe/extension/shared/archive/ListeningArchive;->onCreate(Landroid/app/Activity;)V"
+        )
         videoTimeHook(HOOK, "onTick")
         addSetMetadataHook("${HOOK}->onMetadata(Landroid/media/MediaMetadata;)V")
         addSetPlaybackStateHook("${HOOK}->onPlaybackState(Landroid/media/session/PlaybackState;)V")

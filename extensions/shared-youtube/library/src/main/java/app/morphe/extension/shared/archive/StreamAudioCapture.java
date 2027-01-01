@@ -200,9 +200,7 @@ public final class StreamAudioCapture {
     }
 
     public static boolean isEnabled() {
-        return SharedYouTubeSettings.ARCHIVE_ENABLED.get()
-                && SharedYouTubeSettings.ARCHIVE_AUDIO.get()
-                && !AuthUtils.isIncognito();
+        return ListeningArchive.enabled() && SharedYouTubeSettings.ARCHIVE_AUDIO.get();
     }
 
     static long getMaxDurationMs() {
@@ -326,6 +324,7 @@ public final class StreamAudioCapture {
      * Injection point ({@code MediaRequestPatch.hookMediaRequest}, {@code replacesRequest = false}).
      */
     public static void onMediaRequest(@Nullable MediaHttpRequest request, @Nullable Object callbacks) {
+        ListeningArchive.activate();
         if (request == null || callbacks == null || !isEnabled()) {
             return;
         }

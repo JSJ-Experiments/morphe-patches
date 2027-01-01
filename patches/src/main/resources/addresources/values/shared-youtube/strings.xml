@@ -693,6 +693,7 @@ The ID of the video you watch is sent to the Return YouTube Dislike API, and you
     <string name="morphe_archive_clear_title">Clear listening archive</string>
     <string name="morphe_archive_clear_summary">Delete all recorded ranges, staged audio and artwork in this app. Exported files will remain</string>
     <string name="morphe_archive_empty">No matching plays yet</string>
+    <string name="morphe_archive_caption_failed">Archive couldn’t save subtitles for a played video</string>
     <string name="morphe_archive_error">Unable to complete the archive operation</string>
     <string name="morphe_archive_done">Archive operation complete</string>
     <string name="morphe_archive_sync_started">Offload &amp; sync started</string>

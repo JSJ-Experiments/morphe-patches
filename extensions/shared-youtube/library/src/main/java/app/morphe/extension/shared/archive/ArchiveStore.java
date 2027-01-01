@@ -47,6 +47,10 @@ final class ArchiveStore {
         db = SQLiteDatabase.openOrCreateDatabase(dbFile, null);
         db.enableWriteAheadLogging();
         TextArchive.init(db);
+        ensureColumn("text_jobs","metadata_attempts","INTEGER DEFAULT 0");
+        ensureColumn("text_jobs","metadata_retry","INTEGER DEFAULT 0");
+        ensureColumn("text_jobs","metadata_state","TEXT DEFAULT 'pending'");
+        ensureColumn("text_jobs","advertised","INTEGER DEFAULT 0");
         db.execSQL("CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,title TEXT,artist TEXT," +
                 "duration INTEGER,last_seen INTEGER,retry INTEGER DEFAULT 0)");
         db.execSQL("CREATE TABLE IF NOT EXISTS spans(video TEXT,started INTEGER,from_ms INTEGER," +
@@ -151,6 +155,10 @@ final class ArchiveStore {
                 db.delete("events", events, args);
                 db.delete("cues", events, args);
             }
+            db.execSQL("DELETE FROM cues WHERE video IN forgotten_videos AND NOT EXISTS " +
+                    "(SELECT 1 FROM spans WHERE spans.video=cues.video AND spans.account_id=cues.account)");
+            db.execSQL("DELETE FROM events WHERE kind IN ('caption_cues','video_metadata','text_status') AND video IN forgotten_videos " +
+                    "AND NOT EXISTS (SELECT 1 FROM spans WHERE spans.video=events.video AND spans.account_id=events.account_id)");
             db.execSQL("DELETE FROM media WHERE id IN forgotten_videos AND id NOT IN " +
                     "(SELECT video FROM spans UNION SELECT video FROM events WHERE video IS NOT NULL)");
             db.execSQL("DELETE FROM text_jobs WHERE video IN forgotten_videos AND NOT EXISTS " +
@@ -554,7 +562,7 @@ final class ArchiveStore {
                 while (c.moveToNext()) {
                     long start=c.getLong(2), duration=Math.max(0,c.getLong(3));
                     String name=(c.isNull(1)?c.getString(0):c.getString(1))+" · "+c.getString(5)+"\n"+c.getString(4);
-                    result.add(new Item(-1,c.getString(0),name,c.getLong(6),0,duration,
+                    result.add(new Item(-1,c.getString(0),name,c.getLong(6),java.util.TimeZone.getDefault().getOffset(c.getLong(6))/60000,duration,
                             java.util.Collections.singletonList(new long[]{start,start+duration})));
                 }
             }

@@ -25,9 +25,10 @@ import app.morphe.extension.shared.innertube.utils.AuthUtils;
 /** Never request audio focus, enumerate paired devices or change routing. */
 final class PlaybackContext {
     private static final AtomicBoolean pending = new AtomicBoolean();
-    private static long nextSample;
+    private static volatile long nextSample;
     private static String previousVideo = "", previousState = "";
     private static Object previousProfile, previousAccount;
+    private static long previousGeneration = -1, foregroundGeneration = -1;
     private static long foregroundStart = -1;
     private static Object foregroundProfile, foregroundOwner;
     private static volatile String surface = "unknown";
@@ -46,6 +47,7 @@ final class PlaybackContext {
     }
 
     static void surface(String value) {
+        if (!value.equals(surface)) nextSample=0;
         surface = value;
     }
 
@@ -54,11 +56,13 @@ final class PlaybackContext {
         long now = SystemClock.elapsedRealtime();
         Object profile = ListeningArchive.profileEpoch(), owner = AuthUtils.getAccountEpoch();
         if (!entered && foregroundStart >= 0 && profile == foregroundProfile && owner == foregroundOwner
-                && ListeningArchive.enabled()) {
+                && foregroundGeneration == ListeningArchive.currentGeneration() && ListeningArchive.enabled()) {
             ListeningArchive.recordEvent("foreground_interval", null,
                     "{\"elapsed_ms\":" + (now-foregroundStart) + "}");
         }
+        nextSample=0;
         foregroundStart = entered && ListeningArchive.enabled() ? now : -1;
+        foregroundGeneration = ListeningArchive.currentGeneration();
         foregroundProfile = profile;
         foregroundOwner = owner;
     }
@@ -66,7 +70,7 @@ final class PlaybackContext {
     static void tick(String video, boolean foreground, long now, boolean changed) {
         if (!changed && now < nextSample) return;
         if (!pending.compareAndSet(false,true)) return;
-        nextSample = now + 5000;
+        nextSample = now + 30000;
         Object profile = ListeningArchive.profileEpoch(), owner = AuthUtils.getAccountEpoch();
         long generation = ListeningArchive.currentGeneration();
         String view = foreground ? surface : "background";
@@ -76,9 +80,10 @@ final class PlaybackContext {
                 String value = sample(Utils.getContext(),view).toString();
                 if (profile != ListeningArchive.profileEpoch() || owner != AuthUtils.getAccountEpoch()
                         || generation != ListeningArchive.currentGeneration() || !ListeningArchive.enabled()) return;
-                if (!changed && profile == previousProfile && owner == previousAccount
+                if (!changed && previousGeneration==generation && profile == previousProfile && owner == previousAccount
                         && video.equals(previousVideo) && value.equals(previousState)) return;
-                ListeningArchive.recordEvent("playback_context",video,value);
+                ListeningArchive.recordEvent(new ListeningArchive.Guard(owner,profile,generation),"playback_context",video,value);
+                previousGeneration = generation;
                 previousVideo = video;
                 previousState = value;
                 previousProfile = profile;
@@ -125,7 +130,13 @@ final class PlaybackContext {
                 AudioAttributes attr = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build();
                 JSONArray routes = new JSONArray();
-                for (AudioDeviceInfo device : audio.getAudioDevicesForAttributes(attr)) routes.put(device.getType());
+                for (AudioDeviceInfo device : audio.getAudioDevicesForAttributes(attr)) {
+                    JSONObject route = new JSONObject().put("type",device.getType());
+                    if (app.morphe.extension.shared.settings.SharedYouTubeSettings.ARCHIVE_NETWORK_NAMES.get()
+                            && device.getProductName()!=null)
+                        route.put("name",ArchiveText.clean(device.getProductName().toString(),96));
+                    routes.put(route);
+                }
                 data.put("media_routes",routes);
             } catch (RuntimeException ignored) {}
             try { data.put("spatial_enabled",audio.getSpatializer().isEnabled()); }

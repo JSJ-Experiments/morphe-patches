@@ -1,5 +1,7 @@
 package app.morphe.patches.music.interaction.archive
 
+import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
+import app.morphe.patches.music.shared.MusicActivityOnCreateFingerprint
 import app.morphe.patcher.patch.patch
 import app.morphe.patches.music.misc.auth.authHookPatch
 import app.morphe.patches.music.misc.extension.sharedExtensionPatch
@@ -29,6 +31,9 @@ private val archiveHooks = patch {
         mediaRequestPatch
     )
     execute {
+        MusicActivityOnCreateFingerprint.method.addInstruction(
+            0, "invoke-static { p0 }, Lapp/morphe/extension/shared/archive/ListeningArchive;->onCreate(Landroid/app/Activity;)V"
+        )
         musicVideoTimeHook(HOOK, "onTick")
         addSetMetadataHook("${HOOK}->onMetadata(Landroid/media/MediaMetadata;)V")
         addSetPlaybackStateHook("${HOOK}->onPlaybackState(Landroid/media/session/PlaybackState;)V")

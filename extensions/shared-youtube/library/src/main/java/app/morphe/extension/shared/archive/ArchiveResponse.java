@@ -27,6 +27,8 @@ public final class ArchiveResponse extends UrlRequest.Callback {
     private final long generation=ListeningArchive.currentGeneration();
     private ByteArrayOutputStream bytes;
     private boolean skipped;
+    private java.lang.ref.WeakReference<ByteBuffer> lastBuffer;
+    private int resume;
 
     private ArchiveResponse(UrlRequest.Callback target,String kind,String video,ArchiveText.Track track) {
         this.target=target;
@@ -92,27 +94,32 @@ public final class ArchiveResponse extends UrlRequest.Callback {
     @Override public void onReadCompleted(UrlRequest r,UrlResponseInfo i,ByteBuffer data) throws Exception {
         try {
             if (!skipped) {
-                int count=data.position();
-                if (count>0 && bytes==null) {
-                    if (active.incrementAndGet()>4) {
-                        active.decrementAndGet();
-                        skipped=true;
-                    } else bytes=new ByteArrayOutputStream(Math.min(count,32768));
-                }
-                if (bytes!=null && count>0) {
-                    if (!valid() || count>MAX-bytes.size() ||
-                            (bytes.size()==0 && data.get(0)!='{' && data.get(0)!='[' && data.get(0)!='<')) drop();
-                    else {
-                        ByteBuffer copy=data.duplicate();
-                        copy.flip();
-                        byte[] buffer=new byte[count];
-                        copy.get(buffer);
-                        bytes.write(buffer,0,count);
+                int start=lastBuffer!=null && lastBuffer.get()==data ? resume : 0;
+                int count=data.position()-start;
+                if (count<0 || count>MAX || !valid()) drop();
+                else if (count>0) {
+                    if (bytes==null) {
+                        byte first=data.get(start);
+                        if (first!='{' && first!='[' && first!='<' && !"player".equals(kind)) skipped=true;
+                        else if (active.incrementAndGet()>4) {
+                            active.decrementAndGet();
+                            skipped=true;
+                        } else bytes=new ByteArrayOutputStream(Math.min(count,32768));
+                    }
+                    if (bytes!=null) {
+                        ArchiveText.append(bytes,data,start);
                     }
                 }
             }
         } catch (RuntimeException ignored) { drop(); }
-        target.onReadCompleted(r,i,data);
+        try {
+            target.onReadCompleted(r,i,data);
+        } finally {
+            if (!skipped) {
+                if (lastBuffer==null || lastBuffer.get()!=data) lastBuffer=new java.lang.ref.WeakReference<>(data);
+                resume=data.position();
+            }
+        }
     }
     @Override public void onFailed(UrlRequest r,UrlResponseInfo i,CronetException e) {
         drop();
@@ -127,10 +134,12 @@ public final class ArchiveResponse extends UrlRequest.Callback {
             if (bytes!=null) {
                 ByteArrayOutputStream response=bytes;
                 bytes=null;
+                var guard=new ListeningArchive.Guard(owner,profile,generation);
+                var capture=new Capture(guard,kind,video,track);
                 try {
                     worker.execute(()->{
-                        try { if (valid()) parse(response.toString("UTF-8")); }
-                        catch (Exception ignored) {}
+                        try { if (guard.valid()) capture.parse(response); }
+                        catch (Exception ignored) { ListeningArchive.dropped.incrementAndGet(); }
                         finally { active.decrementAndGet(); }
                     });
                 } catch (RuntimeException ignored) { active.decrementAndGet(); }
@@ -138,24 +147,35 @@ public final class ArchiveResponse extends UrlRequest.Callback {
         } finally { target.onSucceeded(r,i); }
     }
 
-    private void parse(String data) throws Exception {
-        var scope=new TextArchive.Scope(ListeningArchive.historyAccount(),owner,profile,generation);
-        if (!scope.valid() || scope.account().isEmpty()) return;
-        if (track!=null) {
-            var lines=data.startsWith("<")?ArchiveText.xmlCues(data):ArchiveText.cues(new JSONObject(data));
-            if (!lines.isEmpty()) ListeningArchive.execute(false,db->TextArchive.passive(db,scope,video,null,track,lines));
-            return;
-        }
-        JSONObject obj=new JSONObject(data);
-        if ("player".equals(kind)) {
-            String id=obj.getJSONObject("videoDetails").getString("videoId");
-            if (!AudioSegmentStore.isSafeVideoId(id)) return;
-            String metadata=ArchiveText.metadata(obj,id).put("source","player_response").toString();
-            ListeningArchive.execute(false,db->TextArchive.passive(db,scope,id,metadata,null,null));
-        } else {
-            JSONObject summary=ArchiveText.suggestions(obj,kind);
-            if (scope.valid() && summary!=null)
-                ListeningArchive.recordEvent("recommendations_fetched",null,summary.toString());
+    private record Capture(ListeningArchive.Guard guard,String kind,String video,ArchiveText.Track track) {
+        void parse(ByteArrayOutputStream bytes) throws Exception {
+            var scope=new TextArchive.Scope(ListeningArchive.historyAccount(),guard.owner(),guard.profile(),guard.generation());
+            if (!scope.valid() || scope.account().isEmpty()) return;
+            byte[] raw=bytes.toByteArray();
+            if ("player".equals(kind) && raw[0]!='{') {
+                PlayerObservation.accept(guard,scope,
+                        app.morphe.extension.shared.innertube.PlayerResponseOuterClass.PlayerResponse.parseFrom(raw));
+                return;
+            }
+            String data=new String(raw,java.nio.charset.StandardCharsets.UTF_8);
+            if (track!=null) {
+                var lines=data.startsWith("<")?ArchiveText.xmlCues(data):ArchiveText.cues(new JSONObject(data));
+                if (!lines.isEmpty()) ListeningArchive.execute(false,db->TextArchive.passive(db,scope,video,null,track,lines));
+                return;
+            }
+            JSONObject obj=new JSONObject(data);
+            if ("player".equals(kind)) {
+                String id=obj.getJSONObject("videoDetails").getString("videoId");
+                if (!AudioSegmentStore.isSafeVideoId(id)) return;
+                PlayerObservation.remember(guard,id,ArchiveText.tracks(obj,id,""));
+                String metadata=ArchiveText.metadata(obj,id).put("source","player_response").toString();
+                ListeningArchive.execute(false,db->TextArchive.passive(db,scope,id,metadata,null,null));
+            } else {
+                JSONObject summary=ArchiveText.suggestions(obj,kind);
+                if (scope.valid() && summary!=null)
+                    ListeningArchive.recordEvent(guard,
+                            "recommendations_fetched",null,summary.toString());
+            }
         }
     }
 }

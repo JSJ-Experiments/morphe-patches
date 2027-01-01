@@ -1,0 +1,101 @@
+package app.morphe.extension.shared.archive;
+
+import app.morphe.extension.shared.innertube.PlayerResponseOuterClass.PlayerResponse;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+
+/** Transient caption catalog. Never enqueue a player object or URL for persistence. */
+public final class PlayerObservation {
+    private record Catalog(ListeningArchive.Guard guard,long expires,List<ArchiveText.Track> tracks) {}
+    private static final LinkedHashMap<String,Catalog> catalogs=new LinkedHashMap<>();
+
+    static synchronized void clear() { catalogs.clear(); }
+
+    static synchronized void remember(ListeningArchive.Guard guard,String video,List<ArchiveText.Track> tracks) {
+        if (!guard.valid() || tracks.isEmpty()) return;
+        long now=android.os.SystemClock.elapsedRealtime();
+        catalogs.values().removeIf(c->c.expires<=now || !c.guard.valid());
+        if (catalogs.size()>=4) catalogs.remove(catalogs.keySet().iterator().next());
+        Catalog catalog=new Catalog(guard,now+300000,List.copyOf(tracks));
+        catalogs.put(video,catalog);
+        // Don't retain the catalog itself in a delayed task.
+        app.morphe.extension.shared.Utils.runOnMainThreadDelayed(PlayerObservation::expire,300100);
+        ListeningArchive.execute(false,store->{
+            if (guard.valid()) TextArchive.advertised(store,ListeningArchive.historyAccount(),video);
+        });
+    }
+
+    private static synchronized void expire() {
+        long now=android.os.SystemClock.elapsedRealtime();
+        catalogs.values().removeIf(c->c.expires<=now || !c.guard.valid());
+    }
+
+    static synchronized List<ArchiveText.Track> get(String video) {
+        Catalog cat=catalogs.get(video);
+        return cat!=null && cat.guard.valid() && cat.expires>android.os.SystemClock.elapsedRealtime()
+                ?cat.tracks:List.of();
+    }
+
+    static ArchiveText.Track track(String video,String id,String lang,String url,boolean selected) {
+        if (id==null || lang==null || url==null || url.length()>8192
+                || !lang.matches("[A-Za-z0-9_-]{1,32}") || !id.matches("[a-zA-Z0-9_.:-]{1,128}")) return null;
+        String safe=ArchiveText.timedUrl(url,video);
+        if (safe==null) return null;
+        return new ArchiveText.Track(id,lang,id.startsWith("a.") || "asr".equals(
+                StreamAudioCapture.extractQueryParam(url,"kind")),safe,selected);
+    }
+
+    /** Values come from the player's direct track list, never the translation menu. */
+    public static void direct(ListeningArchive.Guard guard,String video,String selected,List<String[]> items) {
+        if (video==null || !AudioSegmentStore.isSafeVideoId(video) || !guard.valid()) return;
+        var tracks=new ArrayList<ArchiveText.Track>();
+        for (String[] entry:items) {
+            var t=track(video,entry[0],entry[1],entry[2],entry[0]!=null && entry[0].equals(selected));
+            if (t!=null) tracks.add(t);
+        }
+        remember(guard,video,tracks);
+    }
+
+    static JSONObject metadata(PlayerResponse response) throws Exception {
+        var d=response.getVideoDetails();
+        JSONObject out=new JSONObject().put("source","native_player");
+        if (d.hasTitle()) out.put("title",ArchiveText.clean(d.getTitle(),512));
+        if (d.hasChannelId()) out.put("channelId",ArchiveText.clean(d.getChannelId(),64));
+        if (d.hasOwnerChannelName()) out.put("author",ArchiveText.clean(d.getOwnerChannelName(),256));
+        if (d.hasLengthSeconds() && d.getLengthSeconds()>0) out.put("duration_ms",1000L*d.getLengthSeconds());
+        if (d.hasMusicVideoType()) out.put("music_video_type",d.getMusicVideoType());
+        JSONArray offered=new JSONArray();
+        for (var f:response.getStreamingData().getAdaptiveFormatsList()) {
+            if (!f.hasItag()) continue;
+            JSONObject fmt=new JSONObject().put("itag",f.getItag());
+            if (f.hasWidth()) fmt.put("width",f.getWidth());
+            if (f.hasHeight()) fmt.put("height",f.getHeight());
+            if (f.hasFps()) fmt.put("fps",f.getFps());
+            if (f.hasBitrate()) fmt.put("bitrate_bps",f.getBitrate());
+            if (f.hasAudioSampleRate()) fmt.put("sample_rate_hz",f.getAudioSampleRate());
+            if (f.hasAudioChannels()) fmt.put("channels",f.getAudioChannels());
+            offered.put(fmt);
+            if (offered.length()>=40) break;
+        }
+        if (offered.length()>0) out.put("offered",offered);
+        return out;
+    }
+
+    static void accept(ListeningArchive.Guard guard,TextArchive.Scope scope,PlayerResponse response) throws Exception {
+        String video=response.getVideoDetails().getVideoId();
+        if (!AudioSegmentStore.isSafeVideoId(video) || !scope.valid()) return;
+        var candidates=new ArrayList<ArchiveText.Track>();
+        for (var t:response.getCaptions().getPlayerCaptionsTracklistRenderer().getCaptionTracksList()) {
+            var value=track(video,t.getVssId(),t.getLanguageCode(),t.getBaseUrl(),false);
+            if (value!=null) candidates.add(value);
+            if (candidates.size()>=64) break;
+        }
+        remember(guard,video,candidates);
+        String fields=metadata(response).toString();
+        ListeningArchive.execute(false,store->TextArchive.passive(store,scope,video,fields,null,null));
+    }
+}

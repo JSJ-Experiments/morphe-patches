@@ -213,16 +213,16 @@ public final class QueueLikeFilterPatch {
 
     private static final AtomicBoolean archiveScheduled = new AtomicBoolean();
     private static String lastQueue;
-    private static Object lastOwner;
+    private static ListeningArchive.Guard lastGuard;
+    private static final ScheduledExecutorService snapshots = Executors.newSingleThreadScheduledExecutor(
+            DaemonThreads.factory("morphe-queue-archive"));
 
     private static void archiveQueue() {
-        if (!Settings.ARCHIVE_ENABLED.get() || AuthUtils.isIncognito()
+        if (!ListeningArchive.enabled() || ListeningArchive.profileEpoch()==null
                 || !archiveScheduled.compareAndSet(false,true)) return;
-        Object owner = AuthUtils.getAccountEpoch();
-        Object profile = ListeningArchive.profileEpoch();
-        long version = ListeningArchive.currentGeneration();
+        var guard = ListeningArchive.guard();
         try {
-            worker.schedule(() -> {
+            snapshots.schedule(() -> {
                 archiveScheduled.set(false);
                 try {
                     QueueAccess queue = queueRef.get();
@@ -240,7 +240,15 @@ public final class QueueLikeFilterPatch {
                             for (int i=start; i<Math.min(items.size(),start+80); i++) {
                                 String id = queue.patch_likeFilterVideoId(items.get(i));
                                 if (id == null || id.length()!=11) id = "";
-                                if (lane == MAIN_LANE && i==index) currentId=id;
+                                if (lane == MAIN_LANE && i==index) {
+                                    currentId=id;
+                                    var origin=QueueOrigin.source(items.get(i));
+                                    if (origin!=null) {
+                                        json.put("original_video",origin.entry().video());
+                                        json.put("replacement_video",origin.target());
+                                        json.put("original_video_mode",origin.video());
+                                    }
+                                }
                                 ids.put(id);
                             }
                             String name = lane == MAIN_LANE ? "main" : "autoplay";
@@ -248,12 +256,12 @@ public final class QueueLikeFilterPatch {
                         }
                         return new String[]{currentId,json.toString()};
                     });
-                    if (owner!=AuthUtils.getAccountEpoch() || profile!=ListeningArchive.profileEpoch()
-                            || version!=ListeningArchive.currentGeneration() || result[0]==null || result[0].isEmpty()
-                            || (owner==lastOwner && result[1].equals(lastQueue))) return;
-                    ListeningArchive.recordEvent("queue_snapshot",result[0],result[1]);
+                    if (!guard.valid()
+                            || result[0]==null || result[0].isEmpty()
+                            || (guard.equals(lastGuard) && result[1].equals(lastQueue))) return;
+                    ListeningArchive.recordEvent(guard,"queue_snapshot",result[0],result[1]);
                     lastQueue=result[1];
-                    lastOwner=owner;
+                    lastGuard=guard;
                 } catch (Exception ignored) {}
             }, 500, TimeUnit.MILLISECONDS);
         } catch (RuntimeException ignored) { archiveScheduled.set(false); }

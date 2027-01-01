@@ -47,4 +47,44 @@ public class ArchiveTextTest {
         assertEquals(50,PlaybackContext.percent(4,8));
         assertEquals(-1,PlaybackContext.percent(4,0));
     }
+
+    @Test public void nativeCatalogAndManualSelectionOutrankFallback() {
+        var nativeTrack=new ArchiveText.Track(".fr","fr",false,URL,true);
+        var fallback=new ArchiveText.Track(".fr","fr",false,URL+"&stale",false);
+        var auto=new ArchiveText.Track("a.ja","ja",true,URL,false);
+        var english=new ArchiveText.Track(".en","en",false,URL,false);
+        var ordered=TextArchive.prioritize(java.util.List.of(nativeTrack),
+                java.util.List.of(english,fallback,auto),".en");
+        assertEquals(java.util.List.of(english,nativeTrack,auto),ordered);
+        assertEquals(java.util.List.of(nativeTrack,auto,english),
+                TextArchive.prioritize(java.util.List.of(nativeTrack),ordered,""));
+    }
+
+    @Test public void protoPlayerDropsLocatorsAndCredentials() throws Exception {
+        var player=app.morphe.extension.shared.innertube.PlayerResponseOuterClass.PlayerResponse.newBuilder()
+                .setVideoDetails(app.morphe.extension.shared.innertube.PlayerResponseOuterClass.VideoDetails
+                        .newBuilder().setVideoId(VIDEO).setTitle("Observed").setLengthSeconds(57))
+                .setStreamingData(app.morphe.extension.shared.innertube.PlayerResponseOuterClass.StreamingData
+                        .newBuilder().addAdaptiveFormats(app.morphe.extension.shared.innertube.PlayerResponseOuterClass.Format
+                                .newBuilder().setItag(251).setUrl(URL).setSignatureCipher("SECRET"))).build();
+        JSONObject metadata=PlayerObservation.metadata(player);
+        assertEquals(57000,metadata.getLong("duration_ms"));
+        assertEquals(251,metadata.getJSONArray("offered").getJSONObject(0).getInt("itag"));
+        assertFalse(metadata.toString().contains("SECRET"));
+    }
+
+    @Test public void cumulativeAndReusedReadBuffersDoNotRepeatOrMutate() {
+        var out=new java.io.ByteArrayOutputStream();
+        var buffer=java.nio.ByteBuffer.allocateDirect(32);
+        buffer.put((byte)1).put((byte)2);
+        ArchiveText.append(out,buffer,0);
+        buffer.put((byte)3);
+        ArchiveText.append(out,buffer,2);
+        assertEquals(3,buffer.position());
+        assertEquals(32,buffer.limit());
+        buffer.clear();
+        buffer.put((byte)4);
+        ArchiveText.append(out,buffer,0);
+        assertArrayEquals(new byte[]{1,2,3,4},out.toByteArray());
+    }
 }

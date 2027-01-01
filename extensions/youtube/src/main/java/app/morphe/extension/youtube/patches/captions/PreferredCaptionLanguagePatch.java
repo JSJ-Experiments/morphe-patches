@@ -283,12 +283,33 @@ public class PreferredCaptionLanguagePatch {
                 && !AUTO_TRANSLATE_OPTION.equals(track.patch_getLanguageCode());
     }
 
+    private static void observeArchiveTracks(SubtitleManagerInterface manager, CaptionTrackInterface original) {
+        try {
+            var guard=app.morphe.extension.shared.archive.ListeningArchive.guard();
+            if (!guard.valid()) return;
+            var direct=manager.patch_getDirectCaptionTracks();
+            if (direct==null || direct.isEmpty()) return;
+            var items=new java.util.ArrayList<String[]>();
+            String video=null;
+            for (var t:direct) {
+                if (!(t instanceof AutoTranslateCaptionsPatch.CaptionTrackInterface source) || !canDisplayTrack(t)) continue;
+                if (video==null) video=trackVideo(t);
+                items.add(new String[]{t.patch_getVssId(),t.patch_getLanguageCode(),source.patch_getUrl()});
+                if (items.size()>=64) break;
+            }
+            if (video==null || items.isEmpty()) return;
+            String selected=canDisplayTrack(original)?original.patch_getVssId():null;
+            app.morphe.extension.shared.archive.PlayerObservation.direct(guard,video,selected,items);
+        } catch (RuntimeException | LinkageError ignored) {}
+    }
+
     /**
      * Injection point: Called after SubtitleManager.getDefaultCaptionTrack() at caller-site.
      */
     @Nullable
     public static CaptionTrackInterface getPreferredCaptionTrack(
             SubtitleManagerInterface subtitleManager, @Nullable CaptionTrackInterface originalTrack) {
+        observeArchiveTracks(subtitleManager,originalTrack);
         if (!CaptionsActive.captions()) return originalTrack;
         try {
             // CC off guard: Preserve explicitly disabled caption option.

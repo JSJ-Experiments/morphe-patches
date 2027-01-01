@@ -254,6 +254,7 @@ public class ReturnYouTubeDislikeAPI {
         Utils.verifyOffMainThread();
         Objects.requireNonNull(videoId);
 
+        var archiveGuard = app.morphe.extension.shared.archive.ListeningArchive.guard();
         if (checkIfRateLimitInEffect("fetchVotes")) {
             return null;
         }
@@ -299,7 +300,7 @@ public class ReturnYouTubeDislikeAPI {
                     RYDVoteData votingData = new RYDVoteData(json);
                     try {
                         if (videoId.equals(votingData.videoId)) {
-                            app.morphe.extension.shared.archive.ListeningArchive.recordEvent("ryd_estimate", videoId,
+                            app.morphe.extension.shared.archive.ListeningArchive.recordEvent(archiveGuard,"ryd_estimate", videoId,
                                     new JSONObject().put("likes",votingData.getLikeCount())
                                             .put("dislikes",votingData.getDislikeCount())
                                             .put("views",votingData.viewCount).toString());

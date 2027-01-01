@@ -51,6 +51,8 @@ public final class ListeningArchive {
             new ArrayBlockingQueue<>(128));
     private static ArchiveStore store;
     private static Object epoch;
+    private static volatile boolean active;
+    private static String sampledVideo = "";
     private static volatile Object profileEpoch; // Null until primary-account changes are observable.
 
     public static Object profileEpoch() { return profileEpoch; }
@@ -167,12 +169,27 @@ public final class ListeningArchive {
         health.reset();
         ranges.reset();
         metadata = null;
-        current = title = artist = "";
+        current = title = artist = sampledVideo = "";
         duration = 0;
     }
 
-    static boolean enabled() {
-        return SharedYouTubeSettings.ARCHIVE_ENABLED.get() && !AuthUtils.isIncognito();
+    // Only hooks directly installed by the optional archive patch may activate it.
+    public static void onCreate(Activity activity) {
+        try {
+            active = true;
+            if (!lifecycleRegistered.get()) ensureLifecycleRegistered(activity);
+        } catch (RuntimeException | LinkageError ignored) {}
+    }
+
+    static boolean foreground() { return startedActivities.get() > 0; }
+
+    public static void activate() {
+        active = true;
+        if (!lifecycleRegistered.get() && enabled()) ensureLifecycleRegistered();
+    }
+
+    public static boolean enabled() {
+        return active && SharedYouTubeSettings.ARCHIVE_ENABLED.get() && !AuthUtils.isIncognito();
     }
 
     /**
@@ -224,17 +241,21 @@ public final class ListeningArchive {
     }
 
     static void ensureLifecycleRegistered() {
+        ensureLifecycleRegistered(Utils.getContext());
+    }
+
+    private static void ensureLifecycleRegistered(Context ctx) {
         if (!lifecycleRegistered.compareAndSet(false, true)) {
             return;
         }
         try {
-            Context ctx = Utils.getContext();
             if (ctx == null) {
                 lifecycleRegistered.set(false);
                 return;
             }
             Context appCtx = ctx.getApplicationContext();
             if (!(appCtx instanceof Application app)) {
+                lifecycleRegistered.set(false);
                 return;
             }
             app.getSharedPreferences(APP_PREFERENCES_NAME, Context.MODE_PRIVATE)
@@ -256,6 +277,7 @@ public final class ListeningArchive {
                 @Override
                 public void onActivityResumed(@NonNull Activity a) {
                     lastActivity = new WeakReference<>(a);
+                    if (startedActivities.compareAndSet(0,1)) PlaybackContext.foreground(true);
                 }
 
                 @Override
@@ -297,6 +319,7 @@ public final class ListeningArchive {
     }
 
     public static synchronized boolean recording() {
+        activate();
         Object account = AuthUtils.getAccountEpoch();
         if (account != epoch) {
             // Flush previous account's active range before switching accounts.
@@ -432,8 +455,10 @@ public final class ListeningArchive {
         long now = SystemClock.elapsedRealtime();
         PlaybackRanges.Range range = ranges.sample(video, position, now, System.currentTimeMillis(),
                 length > 0 ? length : video.equals(current) ? duration : 0);
-        if (ranges.heardCurrentPlay())
-            PlaybackContext.tick(video, startedActivities.get() > 0, now, !video.equals(current));
+        if (ranges.heardCurrentPlay()) {
+            PlaybackContext.tick(video, startedActivities.get() > 0, now, !video.equals(sampledVideo));
+            sampledVideo = video;
+        }
         if (range != null && !video.equals(range.video())) persist(range, cachedAccountId);
         if (!video.equals(current)) {
             if (!current.isEmpty()) health.reset();
@@ -490,15 +515,31 @@ public final class ListeningArchive {
      * Records an opportunistic user or system event (e.g. Smart Downloads pin/protect/exclude).
      * No-op when recording is disabled or in Incognito mode.
      */
+    public record Guard(Object owner, Object profile, long generation) {
+        public boolean valid() {
+            return profile != null && profile == profileEpoch && owner == AuthUtils.getAccountEpoch()
+                    && generation == currentGeneration() && enabled();
+        }
+    }
+
+    public static Guard guard() {
+        return new Guard(AuthUtils.getAccountEpoch(), profileEpoch, generation.get());
+    }
+
     public static void recordEvent(String kind, @Nullable String videoId, @Nullable String payload) {
-        if (kind == null || kind.isEmpty() || !enabled()) return;
+        if (!enabled()) return;
+        recordEvent(guard(),kind,videoId,payload);
+    }
+
+    public static void recordEvent(Guard guard, String kind, @Nullable String videoId, @Nullable String payload) {
+        if (kind == null || kind.isEmpty() || !guard.valid()) return;
         long ts = System.currentTimeMillis();
         long version = generation.get();
         String accountId = currentAccountId();
         String safeVideo = videoId == null ? "" : videoId;
         String safePayload = payload == null ? "" : payload;
         execute(false, db -> {
-            if (version == generation.get() && enabled()) {
+            if (version == generation.get() && guard.valid() && accountId.equals(historyAccount())) {
                 db.recordEvent(ts, kind, safeVideo, safePayload, accountId);
             }
         });

@@ -8,6 +8,9 @@
 package app.morphe.patches.shared.misc.request
 
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
+import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
+import app.morphe.patcher.util.addMethod
+import com.android.tools.smali.dexlib2.AccessFlags
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
 import app.morphe.patcher.util.registersUsed
@@ -17,7 +20,8 @@ private lateinit var buildRequestMethod: WeakReference<MutableMethod>
 private var firstBuilderIndex = -1
 private var builderIndex = -1
 private var urlRegister = -1
-private var callbackRegister = -1
+private lateinit var builderReference: com.android.tools.smali.dexlib2.iface.reference.MethodReference
+private var builderRegisters = ""
 private var mapRegister = -1
 private var bodyRegister = -1
 
@@ -28,10 +32,11 @@ internal val buildRequestPatch = patch(
         BuildRequestFingerprint.let {
             it.method.apply {
                 val builderMatch = it.instructionMatches.first()
+                builderReference = builderMatch.methodReference
                 firstBuilderIndex = builderMatch.index
                 builderIndex = builderMatch.index
                 urlRegister = builderMatch.instruction.registersUsed[1]
-                callbackRegister = builderMatch.instruction.registersUsed[2]
+                builderRegisters = builderMatch.instruction.registersUsed.joinToString(", ") { "v$it" }
                 bodyRegister = it.instructionMatches[1].instruction.registersUsed[0]
                 mapRegister = it.instructionMatches[2].instruction.registersUsed[0]
                 buildRequestMethod = WeakReference(this)
@@ -77,14 +82,21 @@ internal fun hookBuildRequest(
 
 /** Observe responses only. No request body, headers or upload provider are passed to the extension. */
 internal fun hookArchiveResponses() {
-    val callback = $$"Lorg/chromium/net/UrlRequest$Callback;"
-    val observer = "Lapp/morphe/extension/shared/archive/ArchiveResponse;"
-    buildRequestMethod.get()!!.addInstructions(
-        builderIndex,
-        """
-            invoke-static { v$urlRegister, v$callbackRegister }, $observer->wrap(Ljava/lang/String;$callback)$callback
-            move-result-object v$callbackRegister
+    val fingerprint = BuildRequestFingerprint
+    val native = builderReference
+    val helper = fingerprint.classDef.addMethod(
+        name = "patch_buildArchiveRequest",
+        accessFlags = listOf(AccessFlags.PRIVATE, AccessFlags.STATIC),
+        parameters = listOf(native.definingClass) + native.parameterTypes.map(CharSequence::toString),
+        returnType = native.returnType,
+        smali = $$"""
+            invoke-static { }, Lapp/morphe/extension/shared/archive/ListeningArchive;->activate()V
+            invoke-static { p1, p2 }, Lapp/morphe/extension/shared/archive/ArchiveResponse;->wrap(Ljava/lang/String;Lorg/chromium/net/UrlRequest$Callback;)Lorg/chromium/net/UrlRequest$Callback;
+            move-result-object p2
+            invoke-virtual { p0, p1, p2, p3 }, $$native
+            move-result-object v0
+            return-object v0
         """
     )
-    builderIndex += 2
+    buildRequestMethod.get()!!.replaceInstruction(builderIndex, "invoke-static { $builderRegisters }, $helper")
 }

@@ -100,6 +100,7 @@ public class SBRequester {
      */
     public static SponsorSegment[] getSegments(String videoId, @Nullable List<SponsorChapter> chapters) {
         Utils.verifyOffMainThread();
+        var archiveGuard = app.morphe.extension.shared.archive.ListeningArchive.guard();
         List<SponsorSegment> segments = new ArrayList<>();
         try {
             HttpURLConnection connection = chapters == null
@@ -157,7 +158,7 @@ public class SBRequester {
                         if (saved.length()>=60) break;
                         saved.put(new JSONArray().put(part.category.name()).put(part.start).put(part.end));
                     }
-                    app.morphe.extension.shared.archive.ListeningArchive.recordEvent("sponsorblock",videoId,
+                    app.morphe.extension.shared.archive.ListeningArchive.recordEvent(archiveGuard,"sponsorblock",videoId,
                             new JSONObject().put("segments",saved).toString());
                 } catch (Exception ignored) {}
                 runVipCheckInBackgroundIfNeeded();
