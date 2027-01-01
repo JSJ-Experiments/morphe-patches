@@ -198,7 +198,7 @@ final class SyncPolicy {
     }
 
     @Nullable
-    private static String readCurrentWifiSsid(Context context, NetworkCapabilities caps) {
+    static String readCurrentWifiSsid(Context context, NetworkCapabilities caps) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
                     && caps.getTransportInfo() instanceof WifiInfo info) {
@@ -215,7 +215,7 @@ final class SyncPolicy {
         return null;
     }
 
-    private static String stripQuotes(String ssid) {
+    static String stripQuotes(String ssid) {
         if (ssid.length() >= 2 && ssid.startsWith("\"") && ssid.endsWith("\"")) {
             return ssid.substring(1, ssid.length() - 1);
         }

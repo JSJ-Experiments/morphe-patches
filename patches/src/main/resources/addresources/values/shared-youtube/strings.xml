@@ -666,6 +666,12 @@ The ID of the video you watch is sent to the Return YouTube Dislike API, and you
     <string name="morphe_archive_min_battery_summary">Battery percentage, from 0 to 100. Ignored while charging</string>
     <string name="morphe_archive_offload_enabled_title">Auto-offload to server</string>
     <string name="morphe_archive_offload_enabled_summary">Automatically offload local audio, history and metadata when rules below are met</string>
+    <string name="morphe_archive_network_names_title">Archive network and audio device names</string>
+    <string name="morphe_archive_network_names_summary">Include available Wi-Fi and audio output names in listening history and server sync</string>
+    <string name="morphe_archive_proxy_url_title">Local Clash or Mihomo controller</string>
+    <string name="morphe_archive_proxy_url_summary">Leave blank to disable. Use http://127.0.0.1:9090 to archive matching media routes, destination IPs and cached delay.</string>
+    <string name="morphe_archive_proxy_secret_title">Local controller secret</string>
+    <string name="morphe_archive_proxy_secret_summary">Optional. Controller settings are excluded from settings sync.</string>
     <string name="morphe_archive_server_url_title">Server URL</string>
     <string name="morphe_archive_server_url_summary">Base URL of your archive offload server (e.g. https://archive.example.com or http://100.x.y.z:8787)</string>
     <string name="morphe_archive_server_token_title">Device bearer token</string>

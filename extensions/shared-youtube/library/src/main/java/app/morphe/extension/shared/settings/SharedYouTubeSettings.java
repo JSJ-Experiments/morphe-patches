@@ -58,6 +58,9 @@ public class SharedYouTubeSettings extends BaseSettings {
     public static final IntegerSetting ARCHIVE_MIN_BATTERY = new IntegerSetting("morphe_archive_min_battery", 70);
     public static final IntegerSetting ARCHIVE_MAX_MINUTES = new IntegerSetting("morphe_archive_max_minutes", 0);
     public static final BooleanSetting ARCHIVE_OFFLOAD_ENABLED = new BooleanSetting("morphe_archive_offload_enabled", TRUE);
+    public static final StringSetting ARCHIVE_PROXY_URL = new StringSetting("morphe_archive_proxy_url", "", false, ImportExport.EXCLUDE);
+    public static final StringSetting ARCHIVE_PROXY_SECRET = new StringSetting("morphe_archive_proxy_secret", "", false, ImportExport.EXCLUDE);
+    public static final BooleanSetting ARCHIVE_NETWORK_NAMES = new BooleanSetting("morphe_archive_network_names", FALSE, false, ImportExport.EXCLUDE);
     public static final StringSetting ARCHIVE_SERVER_URL = new StringSetting("morphe_archive_server_url", "", false, ImportExport.EXCLUDE);
     public static final StringSetting ARCHIVE_SERVER_TOKEN = new StringSetting("morphe_archive_server_token", "", false, ImportExport.EXCLUDE);
     public static final StringSetting ARCHIVE_DEVICE_NAME = new StringSetting("morphe_archive_device_name", "", false, ImportExport.EXCLUDE);

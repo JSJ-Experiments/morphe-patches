@@ -35,6 +35,7 @@ final class StreamTelemetry implements Runnable {
     private final Object account = AuthUtils.getAccountEpoch();
     private final Object profile = ListeningArchive.profileEpoch();
     private final String provider;
+    private volatile JSONObject route;
     private String owner; // Resolved on the sampler worker, never on the network thread.
     private final StreamNetwork.Snapshot initialNetwork = StreamNetwork.snapshot();
     // Single writer: either the synchronized UMP parser or a thread-local range reader.
@@ -78,6 +79,7 @@ final class StreamTelemetry implements Runnable {
             owner = ListeningArchive.historyAccount();
             if (owner.isEmpty() || !valid()) return;
             StreamNetwork.register();
+            StreamRoute.sample(metrics.edge, () -> !sealed && valid(), value -> route = value);
             timer.schedule(this, IDLE_MS, TimeUnit.MILLISECONDS);
             scheduled = true;
         } finally {
@@ -148,7 +150,7 @@ final class StreamTelemetry implements Runnable {
             }
             if (lastChunk < 0) return;
             JSONObject data = metrics.payload().put("provider_at_open", provider)
-                    .put("sample_end", closeReason);
+                    .put("sample_end", closeReason).put("edge_route", route);
             StreamNetwork.Snapshot network = StreamNetwork.snapshot();
             if (initialNetwork != null) data.put("network_at_open", initialNetwork.json());
             if (network != null) {

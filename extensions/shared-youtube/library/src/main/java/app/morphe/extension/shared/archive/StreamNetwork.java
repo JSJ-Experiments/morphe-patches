@@ -5,6 +5,9 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.Build;
+import android.net.wifi.WifiInfo;
+import android.telephony.TelephonyManager;
+import app.morphe.extension.shared.settings.SharedYouTubeSettings;
 
 import androidx.annotation.Nullable;
 
@@ -26,12 +29,16 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
     private final Object registration = new Object();
     private int changes;
 
-    record Snapshot(String transport, boolean vpn, boolean metered, int down, int up, int signal, int changes, Object registration) {
+    record Snapshot(String transport, boolean vpn, boolean metered, int down, int up, int signal, int changes, Object registration,
+                    String cellular, String ssid, int linkMbps) {
         JSONObject json() throws JSONException {
             JSONObject out = new JSONObject().put("transport", transport).put("vpn", vpn).put("metered", metered);
             if (down > 0) out.put("estimated_down_kbps", down);
             if (up > 0) out.put("estimated_up_kbps", up);
             if ("wifi".equals(transport) && signal < 0 && signal >= -127) out.put("wifi_rssi_dbm", signal);
+            if (linkMbps > 0) out.put("wifi_link_kbps", linkMbps * 1000L);
+            if (ssid != null && SharedYouTubeSettings.ARCHIVE_NETWORK_NAMES.get()) out.put("ssid", ssid);
+            if (cellular != null) out.put("cellular", cellular);
             return out;
         }
     }
@@ -66,6 +73,7 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
         } catch (RuntimeException ignored) { }
     }
 
+    @SuppressLint("MissingPermission")
     @Override public synchronized void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
         if (!active) return;
         if (!StreamAudioCapture.isEnabled()) {
@@ -78,10 +86,33 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
         String transport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? "wifi"
                 : caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? "cellular"
                 : caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ? "ethernet" : "other";
+        String cellular = null, ssid = null;
+        int link = 0;
+        if ("wifi".equals(transport)) {
+            if (Build.VERSION.SDK_INT >= 29 && caps.getTransportInfo() instanceof WifiInfo info) {
+                link = info.getLinkSpeed();
+            }
+            if (SharedYouTubeSettings.ARCHIVE_NETWORK_NAMES.get()) {
+                String name = SyncPolicy.readCurrentWifiSsid(Utils.getContext(), caps);
+                if (name != null) {
+                    name = SyncPolicy.stripQuotes(name);
+                    if (!name.isEmpty() && !"<unknown ssid>".equalsIgnoreCase(name)) ssid = name;
+                }
+            }
+        } else if ("cellular".equals(transport)) {
+            try {
+                TelephonyManager phone = Utils.getContext().getSystemService(TelephonyManager.class);
+                if (phone != null) cellular = switch (phone.getDataNetworkType()) {
+                    case TelephonyManager.NETWORK_TYPE_NR -> "5g";
+                    case TelephonyManager.NETWORK_TYPE_LTE -> "lte";
+                    default -> null;
+                };
+            } catch (RuntimeException ignored) { } // No new phone permissions.
+        }
         current = new Snapshot(transport, caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
                 !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
                 caps.getLinkDownstreamBandwidthKbps(), caps.getLinkUpstreamBandwidthKbps(),
-                Build.VERSION.SDK_INT >= 29 ? caps.getSignalStrength() : Integer.MIN_VALUE, changes, registration);
+                Build.VERSION.SDK_INT >= 29 ? caps.getSignalStrength() : Integer.MIN_VALUE, changes, registration, cellular, ssid, link);
     }
 
     @Override public synchronized void onLost(Network network) {

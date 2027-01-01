@@ -76,6 +76,9 @@ internal fun listeningArchivePatch(screen: BasePreferenceScreen.Screen, block: P
                 preferences = setOf(
                     SwitchPreference("morphe_archive_enabled", summary = true),
                     SwitchPreference("morphe_archive_audio", summary = true),
+                    SwitchPreference("morphe_archive_network_names", summary = true),
+                    TextPreference("morphe_archive_proxy_url", inputType = InputType.TEXT),
+                    TextPreference("morphe_archive_proxy_secret", inputType = InputType.TEXT_PASSWORD),
                     TextPreference("morphe_archive_audio_max_mb", inputType = InputType.NUMBER),
                     SwitchPreference("morphe_archive_art", summary = true),
                     TextPreference("morphe_archive_max_minutes", inputType = InputType.NUMBER),
