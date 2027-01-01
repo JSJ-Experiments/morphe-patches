@@ -13,7 +13,6 @@ import android.provider.Settings;
 
 import androidx.annotation.Nullable;
 
-import java.util.Locale;
 
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.innertube.utils.AuthUtils;
@@ -99,8 +98,8 @@ final class SyncPolicy {
 
     static boolean isValidServerUrl(@Nullable String url) {
         if (url == null || url.isEmpty()) return false;
-        String lower = url.toLowerCase(Locale.US);
-        return (lower.startsWith("https://") || lower.startsWith("http://")) && url.length() > 10;
+        return url.length() > 10 && (url.regionMatches(true, 0, "https://", 0, 8)
+                || url.regionMatches(true, 0, "http://", 0, 7));
     }
 
     static boolean isSsidAllowed(@Nullable String currentSsid, @Nullable String allowlistCsv) {

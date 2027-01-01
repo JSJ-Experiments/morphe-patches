@@ -36,7 +36,7 @@ final class ArchiveStore {
     private static final String META_LAST_SYNC_UTC_MS = "last_sync_utc_ms";
     private static final String META_LAST_SYNC_STATUS = "last_sync_status";
 
-    private final String installationId;
+    private String installationId;
     private final String processPrefix = java.util.UUID.randomUUID() + ":";
     private final SQLiteDatabase db;
     private final File dbFile;
@@ -93,6 +93,18 @@ final class ArchiveStore {
         ensureColumn("audio_tracks", "account_id", "TEXT NOT NULL DEFAULT ''");
         ensureColumn("audio_tracks", "synced", "INTEGER NOT NULL DEFAULT 0");
         ensureColumn("audio_tracks", "bytes", "INTEGER NOT NULL DEFAULT 0");
+        if (db.getVersion() < 3) {
+            db.beginTransaction();
+            try {
+                if (db.getVersion() < 3) {
+                    for (String sql : AudioTrackSql.MIGRATE) db.execSQL(sql);
+                    db.setVersion(3);
+                }
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+        }
         ensureColumn("events", "account_id", "TEXT NOT NULL DEFAULT ''");
         ensureColumn("events", "synced", "INTEGER NOT NULL DEFAULT 0");
     }
@@ -130,11 +142,11 @@ final class ArchiveStore {
         }
     }
 
-    void recordAudioTrack(String videoId, int itag, String container, String source, String accountId, long bytes) {
+    void recordAudioTrack(String videoId, int itag, String container, String source, String accountId, long bytes, String variant) {
         String safeAccount = accountId == null ? "" : accountId;
-        db.execSQL("INSERT OR REPLACE INTO audio_tracks(video,itag,container,source,updated_ms,account_id,synced,bytes) " +
-                        "VALUES(?,?,?,?,?,?,0,?)",
-                new Object[]{videoId, itag, container, source, System.currentTimeMillis(), safeAccount, bytes});
+        db.execSQL("INSERT OR REPLACE INTO audio_tracks(video,itag,container,source,updated_ms,account_id,synced,bytes,track_key) " +
+                        "VALUES(?,?,?,?,?,?,0,?,?)",
+                new Object[]{videoId, itag, container, source, System.currentTimeMillis(), safeAccount, bytes, variant});
     }
 
     void recordEvent(long ts, String kind, String videoId, String payload, String accountId) {
@@ -155,7 +167,7 @@ final class ArchiveStore {
             JSONArray eventsJson
     ) {}
 
-    record PendingBlob(String videoId, int itag, String container, String accountId) {}
+    record PendingBlob(String videoId, int itag, String container, String accountId, long length) {}
 
     record PendingThumbnail(String videoId, byte[] jpeg) {}
 
@@ -255,6 +267,7 @@ final class ArchiveStore {
     }
 
     void markBatchSynced(PendingBatch batch) {
+        if (!installationId.equals(batch.installationId())) return;
         db.beginTransaction();
         try {
             for (SpanKey k : batch.spans()) {
@@ -272,10 +285,10 @@ final class ArchiveStore {
     List<PendingBlob> readUnsyncedOfflineAudioRefs(int limit) {
         List<PendingBlob> result = new ArrayList<>();
         try (Cursor c = db.rawQuery(
-                "SELECT video,itag,container,account_id FROM audio_tracks WHERE source=? AND synced=0 ORDER BY updated_ms DESC LIMIT ?",
+                "SELECT video,itag,container,account_id,bytes FROM audio_tracks WHERE source=? AND synced=0 ORDER BY updated_ms DESC LIMIT ?",
                 new String[]{SOURCE_OFFLINE_CACHE, Integer.toString(limit)})) {
             while (c.moveToNext()) {
-                result.add(new PendingBlob(c.getString(0), c.getInt(1), c.getString(2), c.getString(3)));
+                result.add(new PendingBlob(c.getString(0), c.getInt(1), c.getString(2), c.getString(3), c.getLong(4)));
             }
         }
         return result;
@@ -295,8 +308,9 @@ final class ArchiveStore {
         return result;
     }
 
-    void markAudioSynced(String videoId) {
-        db.execSQL("UPDATE audio_tracks SET synced=1 WHERE video=?", new Object[]{videoId});
+    void markAudioSynced(String videoId, String variant, int itag, String source) {
+        db.execSQL("UPDATE audio_tracks SET synced=1 WHERE video=? AND track_key=? AND itag=? AND source=?",
+                new Object[]{videoId, variant, itag, source});
     }
 
     void markThumbnailSynced(String videoId) {
@@ -505,15 +519,19 @@ final class ArchiveStore {
 
     void clear() {
         lastSampledDayEpoch = -1;
+        // seq is local to this history. A clear starts a new lane rather than reusing server positions.
+        String nextId = java.util.UUID.randomUUID().toString();
         db.beginTransaction();
         try {
             for (String table : new String[]{"spans", "media", "art", "audio_tracks", "events", "storage_samples"}) {
                 db.delete(table, null, null);
             }
+            writeMeta("installation_id", nextId);
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
         }
+        installationId = nextId;
         checkpointWal();
     }
 
@@ -572,14 +590,31 @@ final class ArchiveStore {
     private void exportAudioEntries(ZipOutputStream zip) {
         Set<String> exportedVideos = new LinkedHashSet<>();
 
-        // 1. Export best passively captured track per videoId (validates before opening ZIP entry).
+        // Consult the offline database only for tracks already observed in Smart Downloads.
+        Set<String> offlineIds = new LinkedHashSet<>();
+        try (Cursor c = db.rawQuery("SELECT DISTINCT video FROM audio_tracks WHERE source=?",
+                new String[]{SOURCE_OFFLINE_CACHE})) {
+            while (c.moveToNext()) offlineIds.add(c.getString(0));
+        }
         AudioSegmentStore audioStore = StreamAudioCapture.getStore();
         if (audioStore != null) {
             for (AudioSegmentStore.TrackSummary track : audioStore.listBestTracksFast()) {
-                if (exportedVideos.contains(track.videoId())) continue;
+                String name = track.videoId() + (track.trackKey().isEmpty() ? "" : "." + track.trackKey());
+                if (exportedVideos.contains(name)) continue;
+                if (track.trackKey().isEmpty() && offlineIds.contains(track.videoId())) {
+                    var offline = OfflineVideoExporter.getOfflineAudioInfo(track.videoId());
+                    if (offline != null && (!track.complete() || AudioItags.rank(offline.itag()) > AudioItags.rank(track.itag()))) {
+                        try {
+                            if (exportOffline(zip, offline)) {
+                                exportedVideos.add(name);
+                                continue;
+                            }
+                        } catch (IOException ignored) { /* Fall back to the staged copy. */ }
+                    }
+                }
                 try {
-                    boolean exported = audioStore.exportTrack(track.videoId(), track.itag(), (container, writer) -> {
-                        zip.putNextEntry(new ZipEntry("audio/" + track.videoId() + "." + container));
+                    boolean exported = audioStore.exportTrack(track, (container, writer) -> {
+                        zip.putNextEntry(new ZipEntry("audio/" + name + "." + container));
                         try {
                             writer.writeTo(zip);
                         } finally {
@@ -587,7 +622,7 @@ final class ArchiveStore {
                         }
                     });
                     if (exported) {
-                        exportedVideos.add(track.videoId());
+                        exportedVideos.add(name);
                     }
                 } catch (IOException ex) {
                     Logger.printDebug(() -> "Skipping staged audio export for " + track.videoId() + ": " + ex.getMessage());
@@ -595,32 +630,29 @@ final class ArchiveStore {
             }
         }
 
-        // 2. Read-only Smart Downloads offline cache bridge for tracks not already in AudioSegmentStore.
-        try (Cursor c = db.rawQuery(
-                "SELECT DISTINCT video FROM audio_tracks WHERE source = ? ORDER BY updated_ms DESC",
-                new String[]{SOURCE_OFFLINE_CACHE})) {
-            while (c.moveToNext()) {
-                String videoId = c.getString(0);
-                if (exportedVideos.contains(videoId)) continue;
-                OfflineVideoExporter.OfflineAudioInfo info = OfflineVideoExporter.getOfflineAudioInfo(videoId);
-                if (info == null) continue;
-                try {
-                    boolean exported = OfflineVideoExporter.exportOfflineAudio(
-                            videoId, info.itag(), (container, writer) -> {
-                                zip.putNextEntry(new ZipEntry("audio/" + videoId + "." + container));
-                                try {
-                                    writer.writeTo(zip);
-                                } finally {
-                                    zip.closeEntry();
-                                }
-                            });
-                    if (exported) {
-                        exportedVideos.add(videoId);
-                    }
-                } catch (IOException ex) {
-                    Logger.printDebug(() -> "Skipping offline audio export for " + videoId + ": " + ex.getMessage());
+        for (String videoId : offlineIds) {
+            if (exportedVideos.contains(videoId)) continue;
+            OfflineVideoExporter.OfflineAudioInfo info = OfflineVideoExporter.getOfflineAudioInfo(videoId);
+            if (info == null) continue;
+            try {
+                boolean exported = exportOffline(zip, info);
+                if (exported) {
+                    exportedVideos.add(videoId);
                 }
+            } catch (IOException ex) {
+                Logger.printDebug(() -> "Skipping offline audio export for " + videoId + ": " + ex.getMessage());
             }
         }
+    }
+
+    private static boolean exportOffline(ZipOutputStream zip, OfflineVideoExporter.OfflineAudioInfo info) throws IOException {
+        return OfflineVideoExporter.exportOfflineAudio(info.videoId(), info.itag(), (container, writer) -> {
+            zip.putNextEntry(new ZipEntry("audio/" + info.videoId() + "." + container));
+            try {
+                writer.writeTo(zip);
+            } finally {
+                zip.closeEntry();
+            }
+        });
     }
 }

@@ -67,7 +67,7 @@ public class AudioSegmentStoreTest {
         assertEquals(AudioSegmentStore.WriteOutcome.DUPLICATE,
                 store.writeSegment(segWithXtags("vidAAAAAAAA", 251, AudioItags.CONTAINER_WEBM, "lang=en", true, -1, init), quota));
         // Different dubbed/DRC xtags for same (videoId, itag) must NOT interleave!
-        assertEquals(AudioSegmentStore.WriteOutcome.XTAGS_MISMATCH,
+        assertEquals(AudioSegmentStore.WriteOutcome.WRITTEN,
                 store.writeSegment(segWithXtags("vidAAAAAAAA", 251, AudioItags.CONTAINER_WEBM, "lang=es", false, 1, s1), quota));
 
         assertEquals(AudioSegmentStore.WriteOutcome.WRITTEN,
@@ -79,7 +79,7 @@ public class AudioSegmentStoreTest {
 
         // Partial listen reassembly (init + seg 1 + seg 3)
         ByteArrayOutputStream partial = new ByteArrayOutputStream();
-        assertTrue(store.assemble("vidAAAAAAAA", 251, partial));
+        assertTrue(store.exportTrack(store.listBestTracksFast().get(0), (c, w) -> w.writeTo(partial)));
         assertArrayEquals(concat(init, s1, s3), partial.toByteArray());
 
         // Reload store from disk, verify duplicate detection survives restart, then add seg 2.
@@ -252,7 +252,7 @@ public class AudioSegmentStoreTest {
         store.writeSegment(seg("vidTrackAAA", 251, AudioItags.CONTAINER_WEBM, true, -1, chunk), bigQuota);
         Thread.sleep(15);
         store.writeSegment(seg("vidTrackBBB", 251, AudioItags.CONTAINER_WEBM, true, -1, chunk), bigQuota);
-        store.markServerAcked("vidTrackBBB");
+        store.acknowledge(store.getBestTrackSummary("vidTrackBBB"), false);
         Thread.sleep(15);
         long twoTrackQuota = 9000L;
         store.writeSegment(seg("vidTrackCCC", 251, AudioItags.CONTAINER_WEBM, true, -1, chunk), twoTrackQuota);
@@ -260,5 +260,65 @@ public class AudioSegmentStoreTest {
         assertFalse(store.hasTrack("vidTrackBBB"));
         assertTrue(store.hasTrack("vidTrackAAA"));
         assertTrue(store.hasTrack("vidTrackCCC"));
+    }
+
+    @Test public void ranksAndAcknowledgesEachLanguageIndependently() throws IOException {
+        File dir = temp.newFolder("lanes");
+        var store = new AudioSegmentStore(dir);
+        long quota = 32L << 20;
+        byte[] data = {1, 2, 3, 4};
+        String en = AudioItags.trackKey("lang=en"), ja = AudioItags.trackKey("lang=ja");
+        assertNotEquals(en, ja);
+        assertNotEquals(en, AudioItags.trackKey("lang=en&acont=descriptive"));
+        int[] order = {774, 251, 140, 250, 249, 600};
+        for (int i = 1; i < order.length; i++) assertTrue(AudioItags.rank(order[i-1]) > AudioItags.rank(order[i]));
+        store.writeByteRange("video", 249, 0, 4, data, 0, 4, quota, en);
+        store.writeByteRange("video", 251, 0, 8, data, 0, 4, quota, en);
+        store.writeByteRange("video", 251, 0, 4, data, 0, 4, quota, ja);
+        var initial = store.listBestTracksFast();
+        assertEquals(2, initial.size());
+        assertTrue(initial.stream().anyMatch(t -> t.trackKey().equals(en) && t.itag() == 249));
+        store.writeByteRange("video", 251, 4, 8, data, 0, 4, quota, en);
+        var loaded = new AudioSegmentStore(dir);
+        var best = loaded.listBestTracksFast();
+        assertEquals(2, best.size());
+        assertTrue(best.stream().allMatch(t -> t.complete() && t.itag() == 251));
+        var sent = best.stream().filter(t -> t.trackKey().equals(en)).findFirst().orElseThrow();
+        assertTrue(loaded.exportTrack(sent, (container, writer) -> {
+            assertFalse(Thread.holdsLock(loaded));
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            writer.writeTo(out);
+            assertArrayEquals(concat(data, data), out.toByteArray());
+        }));
+        assertTrue(loaded.acknowledge(sent, true));
+        assertTrue(loaded.listBestTracksFast().stream().anyMatch(t -> t.trackKey().equals(ja)));
+        assertFalse(loaded.acknowledge(sent, true));
+    }
+
+    @Test public void onlyContiguousMediaIsCompleteAndStaleAckCannotReclaimGrowth() throws IOException {
+        File dir = temp.newFolder("progress");
+        var store = new AudioSegmentStore(dir);
+        byte[] bytes = {1, 2, 3};
+        for (int seq : new int[]{-1, 0, 2}) {
+            store.writeSegment(segWithXtags("abc", 251, "webm", "", seq < 0, seq, bytes), 1L << 20, "", 15000);
+        }
+        var sent = store.listBestTracksFast().get(0);
+        assertFalse(sent.complete());
+        store.writeSegment(segWithXtags("abc", 251, "webm", "", false, 1, bytes), 1L << 20, "", 15000);
+        assertFalse(store.acknowledge(sent, true));
+        assertTrue(new AudioSegmentStore(dir).listBestTracksFast().get(0).complete());
+    }
+
+    @Test public void prebufferDurationBackfillInvalidatesPartialAckAndSurvivesReload() throws IOException {
+        var dir = temp.newFolder("prebuffer");
+        var store = new AudioSegmentStore(dir);
+        for (int i : new int[]{-1, 0, 1}) {
+            store.writeSegment(segWithXtags("early", 251, "webm", "", i < 0, i, new byte[]{1,2}), 1L << 20);
+        }
+        var partial = store.listBestTracksFast().get(0);
+        assertFalse(partial.complete());
+        store.noteDuration("early", 10001);
+        assertFalse(store.acknowledge(partial, true));
+        assertTrue(new AudioSegmentStore(dir).listBestTracksFast().get(0).complete());
     }
 }

@@ -35,15 +35,27 @@ final class SettingsSync {
     private SettingsSync() {
     }
 
-    static String syncNow(ArchiveStore db, String baseUrl, String token, String appId,
+    private record Checkpoint(long revision, String sha) {}
+
+    private static void saveCheckpoint(long revision, String sha) throws Exception {
+        ListeningArchive.queryBlocking(db -> {
+            db.writeMeta(META_SETTINGS_REV, Long.toString(revision));
+            db.writeMeta(META_SETTINGS_SHA, sha);
+            return Boolean.TRUE;
+        });
+    }
+
+    static String syncNow(String baseUrl, String token, String appId,
                           String deviceName, String appVersion) throws Exception {
         String localJson = exportSettingsOnMainThread();
         if (localJson == null || localJson.isEmpty()) {
             return "settings skipped";
         }
         String localSha = sha256Hex(localJson);
-        long localRev = db.readMetaLong(META_SETTINGS_REV);
-        String lastSyncedSha = db.readMetaString(META_SETTINGS_SHA);
+        Checkpoint saved = ListeningArchive.queryBlocking(db ->
+                new Checkpoint(db.readMetaLong(META_SETTINGS_REV), db.readMetaString(META_SETTINGS_SHA)));
+        long localRev = saved.revision();
+        String lastSyncedSha = saved.sha();
 
         // 1. Fetch current server profile for this app.
         HttpResult remote = requestJson("GET", baseUrl + "/v1/settings/" + appId,
@@ -60,14 +72,12 @@ final class SettingsSync {
                 if (!remoteSha.equals(localSha)) {
                     importSettingsOnMainThread(remoteSettings);
                 }
-                db.writeMeta(META_SETTINGS_REV, Long.toString(remoteRev));
-                db.writeMeta(META_SETTINGS_SHA, remoteSha);
+                saveCheckpoint(remoteRev, remoteSha);
                 return "settings restored (rev " + remoteRev + ")";
             }
 
             if (remoteSha.equals(localSha)) {
-                db.writeMeta(META_SETTINGS_REV, Long.toString(remoteRev));
-                db.writeMeta(META_SETTINGS_SHA, remoteSha);
+                saveCheckpoint(remoteRev, remoteSha);
                 return "settings up to date (rev " + remoteRev + ")";
             }
         } else if (remote.code != 404) {
@@ -84,8 +94,7 @@ final class SettingsSync {
         if (push.code == 200 && push.json != null) {
             long newRev = push.json.optLong("revision", localRev + 1);
             String newSha = push.json.optString("sha256", localSha);
-            db.writeMeta(META_SETTINGS_REV, Long.toString(newRev));
-            db.writeMeta(META_SETTINGS_SHA, newSha);
+            saveCheckpoint(newRev, newSha);
             return "settings backed up (rev " + newRev + ")";
         }
 
@@ -96,8 +105,7 @@ final class SettingsSync {
             String serverSettings = push.json.optString("settings", "");
             if (!serverSettings.isEmpty()) {
                 importSettingsOnMainThread(serverSettings);
-                db.writeMeta(META_SETTINGS_REV, Long.toString(serverRev));
-                db.writeMeta(META_SETTINGS_SHA, serverSha);
+                saveCheckpoint(serverRev, serverSha);
                 return "settings synced from newer device (rev " + serverRev + ")";
             }
         }

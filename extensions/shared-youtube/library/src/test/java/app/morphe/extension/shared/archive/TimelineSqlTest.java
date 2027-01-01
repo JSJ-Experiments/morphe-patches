@@ -110,4 +110,17 @@ public class TimelineSqlTest {
         assertEquals(List.of("5","6","7","8","10","11","12","13","14","15","16"),
                 rows(TimelineSql.AROUND, "me", "me", "11", "me", "11"));
     }
+
+    @Test public void migratesAudioWithoutMergingTracksOrCacheSources() throws SQLException {
+        execute("CREATE TABLE audio_tracks(video TEXT,itag INTEGER,container TEXT,source TEXT,updated_ms INTEGER," +
+                "account_id TEXT,synced INTEGER,bytes INTEGER,PRIMARY KEY(video,itag))");
+        execute("CREATE INDEX by_audio_updated ON audio_tracks(updated_ms DESC)");
+        execute("INSERT INTO audio_tracks VALUES('a',251,'webm','offline_cache',0,'me',1,100)");
+        for (String sql : AudioTrackSql.MIGRATE) execute(sql);
+        for (String variant : List.of("", "en", "ja")) {
+            execute("INSERT INTO audio_tracks(video,itag,source,track_key) VALUES('a',251,'stream',?)", variant);
+        }
+        assertEquals(List.of("4"), rows("SELECT count(*) FROM audio_tracks"));
+        assertEquals(List.of("100"), rows("SELECT bytes FROM audio_tracks WHERE synced=1"));
+    }
 }

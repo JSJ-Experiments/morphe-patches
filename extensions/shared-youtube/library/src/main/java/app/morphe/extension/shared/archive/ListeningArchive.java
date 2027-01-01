@@ -348,6 +348,9 @@ public final class ListeningArchive {
             // Never serialize platform error messages; they may include request details.
             recordEvent("playback_error", current, "{}");
         }
+        boolean jumped = state.getPosition() >= 0 && ranges.heardCurrentPlay()
+                && Math.abs(state.getPosition() - ranges.lastPosition()) > SEEK_STATE_JUMP_MS;
+        if (jumped) health.reset();
         long stalled = health.transition(s, SystemClock.elapsedRealtime(), ranges.heardCurrentPlay());
         if (stalled >= 0) recordEvent("rebuffer", current, "{\"duration_ms\":" + stalled + "}");
         switch (s) {
@@ -369,9 +372,7 @@ public final class ListeningArchive {
             case PlaybackState.STATE_PLAYING -> {
                 PlaybackRanges.Range previous = ranges.speed(state.getPlaybackSpeed());
                 if (previous != null) persist(previous, cachedAccountId);
-                long statePos = state.getPosition();
-                if (ranges.isDirty() && statePos >= 0
-                        && Math.abs(statePos - ranges.lastPosition()) > SEEK_STATE_JUMP_MS) {
+                if (jumped) {
                     flushLocked(true, false);
                 }
             }
@@ -443,25 +444,23 @@ public final class ListeningArchive {
         if (version != generation.get() || !StreamAudioCapture.isEnabled()) return;
         if (offlineProbedVideos.size() >= 256) offlineProbedVideos.clear();
         if (!offlineProbedVideos.add(videoId)) return;
-        AudioSegmentStore audioStore = StreamAudioCapture.getStore();
-        if (audioStore != null && audioStore.hasTrack(videoId)) return;
         OfflineVideoExporter.OfflineAudioInfo info = OfflineVideoExporter.getOfflineAudioInfo(videoId);
         if (info != null && version == generation.get()) {
             db.recordAudioTrack(videoId, info.itag(), info.container(),
-                    ArchiveStore.SOURCE_OFFLINE_CACHE, accountId, info.length());
+                    ArchiveStore.SOURCE_OFFLINE_CACHE, accountId, info.length(), "");
         }
     }
 
-    static void onAudioStaged(long version, String videoId, int itag, String container) {
+    static void onAudioStaged(long version, String videoId, int itag, String container, String variant) {
         if (version != generation.get() || !enabled()) return;
-        String key = videoId + ":" + itag;
+        String key = videoId + ":" + itag + ":" + variant;
         if (!recordedAudioKeys.add(key)) {
             return;
         }
         String accountId = currentAccountId();
         execute(false, db -> {
             if (version == generation.get() && enabled()) {
-                db.recordAudioTrack(videoId, itag, container, ArchiveStore.SOURCE_STREAM, accountId, 0L);
+                db.recordAudioTrack(videoId, itag, container, ArchiveStore.SOURCE_STREAM, accountId, 0L, variant);
             }
         });
     }

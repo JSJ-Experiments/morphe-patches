@@ -119,7 +119,7 @@ public class UmpAudioTapTest {
         byte[] raw = stream.toByteArray();
         List<UmpAudioTap.CapturedSegment> captured = new ArrayList<>();
         UmpAudioTap tap = new UmpAudioTap(
-                (vid, itag, init, startMs, durMs, clen) -> true,
+                (vid, itag, init, startMs, durMs, clen, tags) -> true,
                 captured::add,
                 1024 * 1024,
                 null
@@ -173,7 +173,7 @@ public class UmpAudioTapTest {
 
         List<UmpAudioTap.CapturedSegment> captured = new ArrayList<>();
         UmpAudioTap tap = new UmpAudioTap(
-                (vid, itag, init, startMs, durMs, clen) -> true,
+                (vid, itag, init, startMs, durMs, clen, tags) -> true,
                 captured::add,
                 1024 * 1024,
                 null
@@ -213,7 +213,7 @@ public class UmpAudioTapTest {
 
         List<UmpAudioTap.CapturedSegment> captured = new ArrayList<>();
         UmpAudioTap tap = new UmpAudioTap(
-                (vid, itag, init, startMs, durMs, clen) -> true,
+                (vid, itag, init, startMs, durMs, clen, tags) -> true,
                 captured::add,
                 64 * 1024,
                 "fallback123"

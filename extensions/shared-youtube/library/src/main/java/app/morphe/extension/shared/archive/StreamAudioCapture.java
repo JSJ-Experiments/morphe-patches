@@ -73,7 +73,8 @@ public final class StreamAudioCapture {
     // Lock-free concurrent caches (no exclusive lock on Cronet hot-path reads).
     private static final ConcurrentHashMap<String, Long> knownDurationsMs = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, String> streamUrlIdToVideoId = new ConcurrentHashMap<>();
-    private static final Set<String> serverKnownVideoIds = ConcurrentHashMap.newKeySet();
+    private static final ConcurrentHashMap<String, Integer> completeRanks = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, String> tagKeys = new ConcurrentHashMap<>();
     private static final Set<String> durationRejectedVideoIds = ConcurrentHashMap.newKeySet();
 
     @Nullable
@@ -164,6 +165,7 @@ public final class StreamAudioCapture {
         final String videoId;
         final int itag;
         final long contentLength;
+        String tags;
         long nextRangeOffset;
         @Nullable
         byte[] staging;
@@ -222,20 +224,27 @@ public final class StreamAudioCapture {
         }
     }
 
-    /**
-     * Marks a videoId as already archived on the server so this device skips staging audio for it.
-     * Dispatches store update to {@code audioIo} so the caller never blocks on disk/export locks.
-     */
-    public static void markServerKnown(String videoId) {
-        if (AudioSegmentStore.isSafeVideoId(videoId)) {
-            serverKnownVideoIds.add(videoId);
-            submitControl(() -> {
-                AudioSegmentStore current = store;
-                if (current != null) {
-                    current.markServerAcked(videoId);
-                }
-            });
-        }
+    static void refreshServerSnapshot() {
+        completeRanks.clear();
+    }
+
+    static void markServerKnown(String videoId, String variant, int itag) {
+        if (!AudioSegmentStore.isSafeVideoId(videoId) || !AudioItags.isAudioItag(itag)) return;
+        if (completeRanks.size() >= 4096) completeRanks.clear();
+        completeRanks.merge(variant.isEmpty() ? videoId : videoId + "." + variant, AudioItags.rank(itag), Math::max);
+    }
+
+    // Unknown descriptors are fingerprinted on the audio worker, never on Cronet.
+    private static String keyForTags(String tags) {
+        if (tags == null || tags.isEmpty()) return "";
+        if (tagKeys.size() >= 256) tagKeys.clear();
+        return tagKeys.computeIfAbsent(tags, AudioItags::trackKey);
+    }
+
+    static boolean covered(String videoId, String tags, int itag) {
+        if (completeRanks.isEmpty()) return false;
+        String variant = tags == null || tags.isEmpty() ? "" : tagKeys.get(tags);
+        return variant != null && completeRanks.getOrDefault(variant.isEmpty() ? videoId : videoId + "." + variant, -1) >= AudioItags.rank(itag);
     }
 
     /**
@@ -253,6 +262,11 @@ public final class StreamAudioCapture {
             rejectForDuration(videoId);
         } else {
             durationRejectedVideoIds.remove(videoId);
+            long epoch = clearEpoch.get();
+            submitControl(() -> {
+                AudioSegmentStore current = store;
+                if (current != null && clearEpoch.get() == epoch) current.noteDuration(videoId, durationMs);
+            });
         }
     }
 
@@ -285,6 +299,8 @@ public final class StreamAudioCapture {
         sabrTaps.clear();
         drainStaleTaps();
         durationRejectedVideoIds.clear();
+        completeRanks.clear();
+        tagKeys.clear();
         pendingDeletes.clear();
 
         // Drain queued write tasks and release their accounted bytes so clear() can never be dropped.
@@ -423,7 +439,9 @@ public final class StreamAudioCapture {
             if (rangeStart < 0) {
                 return;
             }
-            if (serverKnownVideoIds.contains(videoId) || durationRejectedVideoIds.contains(videoId)) {
+            String tags = extractQueryParam(url, "xtags");
+            if (tags != null) tags = android.net.Uri.decode(tags);
+            if (covered(videoId, tags, itag) || durationRejectedVideoIds.contains(videoId)) {
                 return;
             }
             long durationMs = parseDurationParamMs(extractQueryParam(url, "dur"));
@@ -443,7 +461,9 @@ public final class StreamAudioCapture {
             }
 
             long contentLength = parseLongOrDefault(extractQueryParam(url, "clen"), -1L);
-            plainTapOnThread.set(new PlainStreamTap(videoId, itag, rangeStart, contentLength));
+            PlainStreamTap plain = new PlainStreamTap(videoId, itag, rangeStart, contentLength);
+            plain.tags = tags;
+            plainTapOnThread.set(plain);
         } catch (Exception ex) {
             Logger.printDebug(() -> "Archive plain stream open skipped: " + ex.getMessage());
         }
@@ -540,13 +560,13 @@ public final class StreamAudioCapture {
         if (!reallocate && len < data.length / 2) {
             data = Arrays.copyOf(data, len);
         }
-        enqueuePlainRange(tap.videoId, tap.itag, startOffset, tap.contentLength, data, len);
+        enqueuePlainRange(tap.videoId, tap.itag, startOffset, tap.contentLength, data, len, tap.tags);
     }
 
     static boolean acceptAudioSegment(String videoId, int itag, boolean isInitSeg,
-                                      long startMs, long durationMs, long contentLength) {
+                                      long startMs, long durationMs, long contentLength, String tags) {
         if (!AudioSegmentStore.isSafeVideoId(videoId)) return false;
-        if (serverKnownVideoIds.contains(videoId) || durationRejectedVideoIds.contains(videoId)) return false;
+        if (covered(videoId, tags, itag) || durationRejectedVideoIds.contains(videoId)) return false;
         long maxMs = getMaxDurationMs();
         if (maxMs > 0) {
             Long known = knownDurationsMs.get(videoId);
@@ -585,9 +605,12 @@ public final class StreamAudioCapture {
                     }
                     AudioSegmentStore s = getStore();
                     if (s == null) return;
-                    AudioSegmentStore.WriteOutcome outcome = s.writeSegment(segment, quota);
+                    String variant = keyForTags(segment.xtags());
+                    if (covered(segment.videoId(), segment.xtags(), segment.itag())) return;
+                    AudioSegmentStore.WriteOutcome outcome = s.writeSegment(segment, quota, variant,
+                            knownDurationsMs.getOrDefault(segment.videoId(), 0L));
                     if (outcome == AudioSegmentStore.WriteOutcome.WRITTEN && epoch == clearEpoch.get()) {
-                        ListeningArchive.onAudioStaged(gen, segment.videoId(), segment.itag(), segment.container());
+                        ListeningArchive.onAudioStaged(gen, segment.videoId(), segment.itag(), segment.container(), variant);
                     }
                 } catch (IOException | RuntimeException ex) {
                     Logger.printDebug(() -> "Audio segment stage failed: " + ex.getMessage());
@@ -604,7 +627,7 @@ public final class StreamAudioCapture {
     }
 
     private static void enqueuePlainRange(String videoId, int itag, long startOffset,
-                                          long contentLength, byte[] data, int length) {
+                                          long contentLength, byte[] data, int length, String tags) {
         long backingBytes = data.length;
         if (!tryReserveQueueBytes(backingBytes)) {
             return;
@@ -628,11 +651,13 @@ public final class StreamAudioCapture {
                     }
                     AudioSegmentStore s = getStore();
                     if (s == null) return;
+                    String variant = keyForTags(tags);
+                    if (covered(videoId, tags, itag)) return;
                     AudioSegmentStore.WriteOutcome outcome = s.writeByteRange(
-                            videoId, itag, startOffset, contentLength, data, 0, length, quota);
+                            videoId, itag, startOffset, contentLength, data, 0, length, quota, variant);
                     if (outcome == AudioSegmentStore.WriteOutcome.WRITTEN && container != null
                             && epoch == clearEpoch.get()) {
-                        ListeningArchive.onAudioStaged(gen, videoId, itag, container);
+                        ListeningArchive.onAudioStaged(gen, videoId, itag, container, variant);
                     }
                 } catch (IOException | RuntimeException ex) {
                     Logger.printDebug(() -> "Audio range stage failed: " + ex.getMessage());

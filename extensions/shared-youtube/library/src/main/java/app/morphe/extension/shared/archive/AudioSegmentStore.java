@@ -57,7 +57,6 @@ public final class AudioSegmentStore {
         WRITTEN,
         DUPLICATE,
         DRM_REJECTED,
-        XTAGS_MISMATCH,
         OVER_TRACK_LIMIT,
         INVALID
     }
@@ -71,7 +70,11 @@ public final class AudioSegmentStore {
             boolean serverAcked,
             boolean hasInitSeg,
             int segmentCount,
-            boolean complete
+            boolean complete,
+            String trackKey,
+            long captureBytes,
+            Object identity,
+            String storageKey
     ) {}
 
     public record StoreStats(
@@ -95,6 +98,8 @@ public final class AudioSegmentStore {
 
     private static final class TrackState {
         final String key;
+        Object identity = new Object();
+        TrackSummary coldSummary;
         final String videoId;
         final int itag;
         final String container;
@@ -109,7 +114,20 @@ public final class AudioSegmentStore {
         long expectedTotalBytes = -1;
         int segmentCount;
         @Nullable
-        String lockedXtags;
+        Long expectedDuration;
+        final TreeMap<Long, Long> mediaTimes = new TreeMap<>();
+        long mediaBytes;
+        String variant() {
+            int end = key.lastIndexOf('.');
+            if (end == videoId.length()) return "";
+            int begin = videoId.length() + 1;
+            return key.substring(key.charAt(begin) == 'r' ? begin + 1 : begin, end);
+        }
+
+        long captureBytes() {
+            if (hasMediaInitSeg && mediaBytes > 0) return mediaBytes;
+            return byteRanges.getOrDefault(0L, 0L);
+        }
 
         final Set<Long> seenSequences = new HashSet<>();
         final Set<Long> seenStartRanges = new HashSet<>();
@@ -126,6 +144,16 @@ public final class AudioSegmentStore {
         }
 
         boolean isRangeComplete() {
+            if (hasMediaInitSeg && mediaBytes > 0) {
+                if (expectedDuration == null || mediaTimes.isEmpty()) return false;
+                long end = 0;
+                for (Map.Entry<Long, Long> interval : mediaTimes.entrySet()) {
+                    // Permit timestamp rounding only, not missing segments or gaps in raw bytes.
+                    if (interval.getKey() > end + 2) return false;
+                    end = interval.getValue();
+                }
+                return end + Math.min(25, expectedDuration / 100) >= expectedDuration;
+            }
             if (expectedTotalBytes <= 0 || byteRanges.size() != 1) return false;
             Map.Entry<Long, Long> first = byteRanges.firstEntry();
             return first != null && first.getKey() == 0L && first.getValue() >= expectedTotalBytes;
@@ -142,12 +170,11 @@ public final class AudioSegmentStore {
             int payloadLength
     ) {}
 
-    private record ReadResult(List<SegmentRecordRef> records, long validEndOffset) {}
+    private record ReadResult(List<SegmentRecordRef> records, long validEndOffset, int duration) {}
 
     private final File rootDir;
     private final Map<String, TrackState> tracks = new HashMap<>();
     private final Set<String> drmRejectedKeys = new HashSet<>();
-    private final Set<String> ackedVideoIds = new HashSet<>();
     private final CRC32 writeCrc = new CRC32();
     private final byte[] headerWriteBuf = new byte[FILE_HEADER_BYTES + RECORD_HEADER_BYTES];
     private long totalBytes;
@@ -171,7 +198,9 @@ public final class AudioSegmentStore {
             String base = name.substring(0, name.length() - FILE_SUFFIX.length());
             int dot = base.lastIndexOf('.');
             if (dot <= 0 || dot >= base.length() - 1) continue;
-            String videoId = base.substring(0, dot);
+            int first = base.indexOf('.');
+            String videoId = base.substring(0, first);
+            if (first != dot && !base.substring(first + 1, dot).matches("r|r?[a-f0-9]{32}")) continue;
             if (!isSafeVideoId(videoId)) continue;
             int itag;
             try {
@@ -181,17 +210,46 @@ public final class AudioSegmentStore {
             }
             String container = AudioItags.containerForItag(itag);
             if (container == null) continue;
-            String key = trackKey(videoId, itag);
+            String key = base;
             TrackState state = new TrackState(key, videoId, itag, container, f);
             state.fileBytes = f.length();
             state.lastAccessMs = f.lastModified();
-            state.serverAcked = ackedVideoIds.contains(videoId);
             tracks.put(key, state);
             totalBytes += state.fileBytes;
         }
     }
 
+    synchronized void noteDuration(String video, long duration) {
+        for (TrackState track : tracks.values()) {
+            if (!video.equals(track.videoId) || !track.indexLoaded || track.mediaBytes == 0) continue;
+            try {
+                setDuration(track, duration);
+            } catch (IOException ignored) {
+                // A later segment can retry. Without evidence, the capture remains partial.
+            }
+        }
+    }
+
+    private static void setDuration(TrackState track, long duration) throws IOException {
+        if (duration <= 0 || duration > Integer.MAX_VALUE || track.expectedDuration != null) return;
+        if (track.fileBytes >= FILE_HEADER_BYTES) {
+            try (RandomAccessFile file = new RandomAccessFile(track.file, "rw")) {
+                file.seek(12); // Reserved header word in v1.
+                file.writeInt((int) duration);
+            }
+        }
+        track.expectedDuration = duration;
+        track.identity = new Object();
+        track.serverAcked = false;
+        track.coldSummary = null;
+    }
+
     public synchronized WriteOutcome writeSegment(UmpAudioTap.CapturedSegment seg, long maxQuotaBytes) throws IOException {
+        return writeSegment(seg, maxQuotaBytes, AudioItags.trackKey(seg == null ? null : seg.xtags()), 0);
+    }
+
+    synchronized WriteOutcome writeSegment(UmpAudioTap.CapturedSegment seg, long maxQuotaBytes,
+                                           String variant, long duration) throws IOException {
         if (seg == null || !isSafeVideoId(seg.videoId()) || seg.length() <= 0
                 || seg.data() == null || seg.length() > seg.data().length) {
             return WriteOutcome.INVALID;
@@ -200,7 +258,7 @@ public final class AudioSegmentStore {
         if (container == null) {
             return WriteOutcome.INVALID;
         }
-        String key = trackKey(seg.videoId(), seg.itag());
+        String key = trackKey(seg.videoId(), seg.itag(), variant);
         if (drmRejectedKeys.contains(key)) {
             return WriteOutcome.DRM_REJECTED;
         }
@@ -208,15 +266,7 @@ public final class AudioSegmentStore {
         TrackState track = getOrCreateTrack(key, seg.videoId(), seg.itag(), container);
         ensureIndexLoaded(track);
 
-        // Lock xtags per (videoId, itag) so dubbed or DRC variants never interleave in one file.
-        String xtags = seg.xtags() == null ? "" : seg.xtags();
-        if (track.lockedXtags == null) {
-            if (!xtags.isEmpty() || track.hasMediaInitSeg || track.segmentCount > 0) {
-                track.lockedXtags = xtags;
-            }
-        } else if (!track.lockedXtags.equals(xtags)) {
-            return WriteOutcome.XTAGS_MISMATCH;
-        }
+        setDuration(track, duration);
 
         if (seg.isInitSeg()) {
             if (DrmDetector.isEncryptedInitSegment(seg.data(), 0, seg.length(), container)) {
@@ -244,8 +294,9 @@ public final class AudioSegmentStore {
         appendRecord(track, type, seg.sequenceNumber(), seg.startRange(), seg.startMs(), seg.durationMs(),
                 seg.data(), 0, seg.length());
 
-        if (track.lockedXtags == null) {
-            track.lockedXtags = xtags;
+        track.mediaBytes += seg.length();
+        if (!seg.isInitSeg() && seg.startMs() >= 0 && seg.durationMs() > 0) {
+            addInterval(track.mediaTimes, seg.startMs(), seg.startMs() + seg.durationMs());
         }
         if (seg.isInitSeg()) {
             track.hasMediaInitSeg = true;
@@ -264,6 +315,12 @@ public final class AudioSegmentStore {
     public synchronized WriteOutcome writeByteRange(String videoId, int itag, long startRange,
                                                     long totalContentLength, byte[] data, int offset, int length,
                                                     long maxQuotaBytes) throws IOException {
+        return writeByteRange(videoId, itag, startRange, totalContentLength, data, offset, length, maxQuotaBytes, "");
+    }
+
+    synchronized WriteOutcome writeByteRange(String videoId, int itag, long startRange,
+            long totalContentLength, byte[] data, int offset, int length, long maxQuotaBytes,
+            String variant) throws IOException {
         if (!isSafeVideoId(videoId) || startRange < 0 || data == null || offset < 0 || length <= 0
                 || offset + length > data.length) {
             return WriteOutcome.INVALID;
@@ -272,7 +329,8 @@ public final class AudioSegmentStore {
         if (container == null) {
             return WriteOutcome.INVALID;
         }
-        String key = trackKey(videoId, itag);
+        // Range streams and UMP segments have different assembly rules even at the same itag.
+        String key = trackKey(videoId, itag, "r" + variant);
         if (drmRejectedKeys.contains(key)) {
             return WriteOutcome.DRM_REJECTED;
         }
@@ -312,7 +370,7 @@ public final class AudioSegmentStore {
             long s = slice[0];
             int sliceLen = (int) (slice[1] - s);
             int sliceOff = offset + (int) (s - rangeStart);
-            appendRecord(track, TYPE_BYTE_RANGE, -1, s, -1, 0, data, sliceOff, sliceLen);
+            appendRecord(track, TYPE_BYTE_RANGE, -1, s, -1, totalContentLength, data, sliceOff, sliceLen);
             addInterval(track.byteRanges, s, slice[1]);
             track.segmentCount++;
             if (s == 0) {
@@ -341,23 +399,48 @@ public final class AudioSegmentStore {
         return toSummary(best);
     }
 
-    /**
-     * Returns one best track candidate per {@code videoId} (largest/most complete first)
-     * using cached file metadata without performing full-file CRC scans under the store lock.
-     */
-    public synchronized List<TrackSummary> listBestTracksFast() {
-        Map<String, TrackState> bestByVideo = new HashMap<>();
-        for (TrackState t : tracks.values()) {
-            if (t.fileBytes <= FILE_HEADER_BYTES) continue;
-            TrackState cur = bestByVideo.get(t.videoId);
-            if (cur == null || isBetterCandidate(t, cur)) {
-                bestByVideo.put(t.videoId, t);
+    /** Recover cold indexes one file at a time; do not lock out staging for an entire archive. */
+    public List<TrackSummary> listBestTracksFast() {
+        List<TrackState> snapshot;
+        synchronized (this) {
+            snapshot = new ArrayList<>(tracks.values());
+        }
+        Map<String, TrackSummary> best = new HashMap<>();
+        for (TrackState t : snapshot) {
+            TrackSummary candidate;
+            synchronized (this) {
+                if (tracks.get(t.key) != t || t.fileBytes <= FILE_HEADER_BYTES) continue;
+                candidate = t.indexLoaded ? toSummary(t) : t.coldSummary;
             }
+            if (candidate == null) {
+                // Skip payloads on a cold listing. CRC/DRM verification still precedes export and append.
+                ReadResult read;
+                try {
+                    read = readRecords(t.file, false);
+                } catch (IOException ignored) {
+                    continue;
+                }
+                synchronized (this) {
+                    if (tracks.get(t.key) != t || t.indexLoaded) continue;
+                    if (read.validEndOffset != t.fileBytes) {
+                        ensureIndexLoadedQuiet(t);
+                        candidate = toSummary(t);
+                    } else {
+                        TrackState tmp = new TrackState(t.key, t.videoId, t.itag, t.container, t.file);
+                        restoreRecords(tmp, read);
+                        candidate = new TrackSummary(t.videoId, t.itag, t.container, t.fileBytes, t.lastAccessMs,
+                                t.serverAcked, tmp.hasMediaInitSeg || tmp.hasRangeZero, tmp.segmentCount,
+                                tmp.isRangeComplete(), t.variant(), tmp.captureBytes(), t.identity, t.key);
+                        t.coldSummary = candidate;
+                    }
+                }
+            }
+            if (!candidate.hasInitSeg() || candidate.segmentCount() == 0) continue;
+            String lane = t.videoId + "." + candidate.trackKey();
+            TrackSummary current = best.get(lane);
+            if (current == null || better(candidate, current)) best.put(lane, candidate);
         }
-        List<TrackSummary> result = new ArrayList<>(bestByVideo.size());
-        for (TrackState t : bestByVideo.values()) {
-            result.add(toSummary(t));
-        }
+        List<TrackSummary> result = new ArrayList<>(best.values());
         result.sort(Comparator.comparingLong(TrackSummary::lastAccessMs).reversed());
         return result;
     }
@@ -376,15 +459,6 @@ public final class AudioSegmentStore {
             }
         }
         return new StoreStats(tracks.size(), totalBytes, acked, ackedBytes, oldest);
-    }
-
-    public synchronized void markServerAcked(String videoId) {
-        ackedVideoIds.add(videoId);
-        for (TrackState t : tracks.values()) {
-            if (t.videoId.equals(videoId)) {
-                t.serverAcked = true;
-            }
-        }
     }
 
     public synchronized void deleteVideo(String videoId) {
@@ -413,7 +487,6 @@ public final class AudioSegmentStore {
         }
         tracks.clear();
         drmRejectedKeys.clear();
-        ackedVideoIds.clear();
         totalBytes = 0;
     }
 
@@ -426,7 +499,7 @@ public final class AudioSegmentStore {
     public synchronized String assembleBest(String videoId, OutputStream out) throws IOException {
         TrackState best = findBestTrack(videoId);
         if (best == null) return null;
-        return assemble(best.videoId, best.itag, out) ? best.container : null;
+        return exportTrack(toSummary(best), (container, writer) -> writer.writeTo(out)) ? best.container : null;
     }
 
     /**
@@ -434,15 +507,51 @@ public final class AudioSegmentStore {
      * {@code consumer}, so callers like ZIP export never create empty or corrupt entries.
      */
     public synchronized boolean exportTrack(String videoId, int itag, StreamConsumer consumer) throws IOException {
-        TrackState track = tracks.get(trackKey(videoId, itag));
-        if (track == null || !track.file.isFile() || track.file.length() <= FILE_HEADER_BYTES) {
-            return false;
+        TrackState track = tracks.get(trackKey(videoId, itag, ""));
+        if (track == null) track = tracks.get(trackKey(videoId, itag, "r"));
+        return track != null && exportTrack(toSummary(track), consumer);
+    }
+
+    public synchronized boolean acknowledge(TrackSummary sent, boolean reclaim) {
+        String key = sent.storageKey();
+        TrackState track = tracks.get(key);
+        if (track == null || track.identity != sent.identity() || track.fileBytes != sent.fileBytes()) return false;
+        track.serverAcked = true;
+        track.coldSummary = null;
+        if (reclaim) {
+            tracks.remove(key);
+            deleteTrackFile(track);
+            // An ACK for a complete track also covers inferior renditions of that exact lane.
+            if (sent.complete()) {
+                var it = tracks.values().iterator();
+                while (it.hasNext()) {
+                    TrackState other = it.next();
+                    if (other.videoId.equals(sent.videoId()) && other.variant().equals(sent.trackKey())
+                            && AudioItags.rank(other.itag) <= AudioItags.rank(sent.itag())) {
+                        it.remove();
+                        deleteTrackFile(other);
+                    }
+                }
+            }
         }
-        AssemblyPlan plan = buildAssemblyPlan(track);
-        if (plan == null) {
-            return false;
+        return true;
+    }
+
+    public boolean exportTrack(TrackSummary sent, StreamConsumer consumer) throws IOException {
+        AssemblyPlan plan;
+        RandomAccessFile snapshot;
+        synchronized (this) {
+            TrackState track = tracks.get(sent.storageKey());
+            if (track == null || track.identity != sent.identity() || track.fileBytes != sent.fileBytes()
+                    || !track.file.isFile()) return false;
+            plan = buildAssemblyPlan(track);
+            if (plan == null) return false;
+            // Pin the inode, not the monitor. Appends cannot change the immutable planned slices.
+            snapshot = new RandomAccessFile(track.file, "r");
         }
-        consumer.accept(track.container, out -> executeAssemblyPlan(track.file, plan, out));
+        try (snapshot) {
+            consumer.accept(sent.container(), out -> executeAssemblyPlan(snapshot, plan, out));
+        }
         return true;
     }
 
@@ -450,7 +559,8 @@ public final class AudioSegmentStore {
      * Reassembles staged segments/byte-ranges for {@code (videoId, itag)} into a valid playable stream.
      */
     public synchronized boolean assemble(String videoId, int itag, OutputStream out) throws IOException {
-        TrackState track = tracks.get(trackKey(videoId, itag));
+        TrackState track = tracks.get(trackKey(videoId, itag, ""));
+        if (track == null) track = tracks.get(trackKey(videoId, itag, "r"));
         if (track == null || !track.file.isFile() || track.file.length() <= FILE_HEADER_BYTES) {
             return false;
         }
@@ -458,7 +568,9 @@ public final class AudioSegmentStore {
         if (plan == null) {
             return false;
         }
-        executeAssemblyPlan(track.file, plan, out);
+        try (RandomAccessFile file = new RandomAccessFile(track.file, "r")) {
+            executeAssemblyPlan(file, plan, out);
+        }
         return true;
     }
 
@@ -468,8 +580,8 @@ public final class AudioSegmentStore {
 
     @Nullable
     private AssemblyPlan buildAssemblyPlan(TrackState track) throws IOException {
-        ReadResult read = readValidRecords(track.file);
-        if (read.records.isEmpty()) {
+        ReadResult read = readRecords(track.file, true);
+        if (read.records.isEmpty() || read.validEndOffset != track.fileBytes) {
             return null;
         }
 
@@ -556,12 +668,10 @@ public final class AudioSegmentStore {
         return DrmDetector.isEncryptedInitSegment(prefix, 0, filled, container);
     }
 
-    private static void executeAssemblyPlan(File file, AssemblyPlan plan, OutputStream out) throws IOException {
+    private static void executeAssemblyPlan(RandomAccessFile raf, AssemblyPlan plan, OutputStream out) throws IOException {
         byte[] copyBuf = new byte[STREAM_COPY_BUFFER];
-        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
-            for (CopySpan span : plan.spans) {
-                copySlice(raf, span.fileOffset, span.length, out, copyBuf);
-            }
+        for (CopySpan span : plan.spans) {
+            copySlice(raf, span.fileOffset, span.length, out, copyBuf);
         }
         out.flush();
     }
@@ -616,7 +726,7 @@ public final class AudioSegmentStore {
             putShort(headerWriteBuf, hdrPos, AudioItags.CONTAINER_WEBM.equals(track.container)
                     ? CONTAINER_WEBM_CODE : CONTAINER_M4A_CODE); hdrPos += 2;
             putInt(headerWriteBuf, hdrPos, track.itag); hdrPos += 4;
-            putInt(headerWriteBuf, hdrPos, 0); hdrPos += 4;
+            putInt(headerWriteBuf, hdrPos, track.expectedDuration == null ? 0 : track.expectedDuration.intValue()); hdrPos += 4;
         }
         headerWriteBuf[hdrPos++] = type;
         headerWriteBuf[hdrPos++] = 0;
@@ -637,6 +747,7 @@ public final class AudioSegmentStore {
         }
 
         long delta = hdrPos + (long) length;
+        track.serverAcked = false;
         track.fileBytes += delta;
         totalBytes += delta;
         touch(track);
@@ -645,9 +756,8 @@ public final class AudioSegmentStore {
     private TrackState getOrCreateTrack(String key, String videoId, int itag, String container) {
         TrackState track = tracks.get(key);
         if (track == null) {
-            File file = new File(rootDir, videoId + "." + itag + FILE_SUFFIX);
+            File file = new File(rootDir, key + FILE_SUFFIX);
             track = new TrackState(key, videoId, itag, container, file);
-            track.serverAcked = ackedVideoIds.contains(videoId);
             track.indexLoaded = !file.exists();
             tracks.put(key, track);
         }
@@ -656,7 +766,6 @@ public final class AudioSegmentStore {
 
     private void ensureIndexLoaded(TrackState track) throws IOException {
         if (track.indexLoaded) return;
-        track.indexLoaded = true;
         if (!track.file.isFile()) {
             reconcileFileBytes(track, 0L);
             return;
@@ -666,20 +775,31 @@ public final class AudioSegmentStore {
             reconcileFileBytes(track, 0L);
             return;
         }
-        ReadResult read = readValidRecords(track.file);
+        ReadResult read = readRecords(track.file, true);
         // Truncate any crash-corrupted tail before future appends so new records remain readable.
         if (read.validEndOffset < physicalLen) {
             truncateFileQuietly(track.file, read.validEndOffset);
         }
         reconcileFileBytes(track, read.validEndOffset);
+        restoreRecords(track, read);
+        track.indexLoaded = true;
+        track.coldSummary = null;
+    }
+
+    private static void restoreRecords(TrackState track, ReadResult read) {
+        if (read.duration > 0) track.expectedDuration = (long) read.duration;
 
         for (SegmentRecordRef r : read.records) {
             if (r.type == TYPE_INIT_SEG) {
+                track.mediaBytes += r.payloadLength;
                 track.hasMediaInitSeg = true;
             } else if (r.type == TYPE_MEDIA_SEG) {
+                track.mediaBytes += r.payloadLength;
+                if (r.startMs >= 0 && r.durationMs > 0) addInterval(track.mediaTimes, r.startMs, r.startMs + r.durationMs);
                 recordSeenMediaKeys(track, r.sequenceNumber, r.startRange, r.startMs);
                 track.segmentCount++;
             } else if (r.type == TYPE_BYTE_RANGE) {
+                if (r.durationMs > 0) track.expectedTotalBytes = r.durationMs;
                 addInterval(track.byteRanges, r.startRange, r.startRange + r.payloadLength);
                 if (r.startRange == 0) track.hasRangeZero = true;
                 track.segmentCount++;
@@ -712,23 +832,24 @@ public final class AudioSegmentStore {
         }
     }
 
-    private ReadResult readValidRecords(File file) throws IOException {
+    private ReadResult readRecords(File file, boolean verify) throws IOException {
         List<SegmentRecordRef> records = new ArrayList<>();
         long fileLen = file.length();
         if (fileLen < FILE_HEADER_BYTES) {
-            return new ReadResult(records, 0L);
+            return new ReadResult(records, 0L, 0);
         }
 
+        int expectedDuration = 0;
         long validEnd = 0L;
-        byte[] crcBuf = new byte[STREAM_COPY_BUFFER];
-        try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(file), 16384))) {
+        byte[] crcBuf = verify ? new byte[STREAM_COPY_BUFFER] : null;
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(file), verify ? 16384 : 512))) {
             int magic = in.readInt();
             short version = in.readShort();
             in.readShort(); // container code
             in.readInt();   // itag
-            in.readInt();   // reserved
+            expectedDuration = in.readInt();
             if (magic != FILE_MAGIC || version != FILE_VERSION) {
-                return new ReadResult(records, 0L);
+                return new ReadResult(records, 0L, 0);
             }
 
             long offset = FILE_HEADER_BYTES;
@@ -753,16 +874,22 @@ public final class AudioSegmentStore {
                 crc.reset();
                 int remaining = payloadLen;
                 while (remaining > 0) {
+                    if (!verify) {
+                        int skipped = in.skipBytes(remaining);
+                        if (skipped == 0) return new ReadResult(records, validEnd, expectedDuration);
+                        remaining -= skipped;
+                        continue;
+                    }
                     int read = in.read(crcBuf, 0, Math.min(remaining, crcBuf.length));
                     if (read < 0) {
-                        return new ReadResult(records, validEnd);
+                        return new ReadResult(records, validEnd, expectedDuration);
                     }
                     crc.update(crcBuf, 0, read);
                     remaining -= read;
                 }
                 offset += payloadLen;
 
-                if ((int) crc.getValue() != expectedCrc) {
+                if (verify && (int) crc.getValue() != expectedCrc) {
                     break; // Corrupted trailing record.
                 }
                 records.add(new SegmentRecordRef(type, seq, startRange, startMs, durationMs, payloadStart, payloadLen));
@@ -771,7 +898,7 @@ public final class AudioSegmentStore {
         } catch (EOFException ignored) {
             // Trailing partial write ignored safely.
         }
-        return new ReadResult(records, validEnd);
+        return new ReadResult(records, validEnd, expectedDuration);
     }
 
     private void rejectDrmTrack(TrackState track) {
@@ -813,18 +940,22 @@ public final class AudioSegmentStore {
         TrackState best = null;
         for (TrackState t : tracks.values()) {
             if (!t.videoId.equals(videoId) || t.fileBytes <= FILE_HEADER_BYTES) continue;
-            if (best == null || isBetterCandidate(t, best)) {
+            ensureIndexLoadedQuiet(t);
+            if (best == null || better(toSummary(t), toSummary(best))) {
                 best = t;
             }
         }
         return best;
     }
 
-    private static boolean isBetterCandidate(TrackState candidate, TrackState current) {
-        if (candidate.isRangeComplete() != current.isRangeComplete()) {
-            return candidate.isRangeComplete();
+    private static boolean better(TrackSummary candidate, TrackSummary current) {
+        if (candidate.complete() != current.complete()) {
+            return candidate.complete();
         }
-        return candidate.fileBytes > current.fileBytes;
+        int quality = Integer.compare(AudioItags.rank(candidate.itag), AudioItags.rank(current.itag));
+        if (quality != 0) return quality > 0;
+        if (candidate.captureBytes() != current.captureBytes()) return candidate.captureBytes() > current.captureBytes();
+        return candidate.itag > current.itag;
     }
 
     private static TrackSummary toSummary(TrackState t) {
@@ -837,7 +968,7 @@ public final class AudioSegmentStore {
                 t.serverAcked,
                 t.hasMediaInitSeg || t.hasRangeZero,
                 t.segmentCount,
-                t.isRangeComplete()
+                t.isRangeComplete(), t.variant(), t.captureBytes(), t.identity, t.key
         );
     }
 
@@ -922,8 +1053,8 @@ public final class AudioSegmentStore {
         track.lastAccessMs = System.currentTimeMillis();
     }
 
-    private static String trackKey(String videoId, int itag) {
-        return videoId + "." + itag;
+    private static String trackKey(String videoId, int itag, String variant) {
+        return videoId + (variant.isEmpty() ? "" : "." + variant) + "." + itag;
     }
 
     static boolean isSafeVideoId(@Nullable String videoId) {

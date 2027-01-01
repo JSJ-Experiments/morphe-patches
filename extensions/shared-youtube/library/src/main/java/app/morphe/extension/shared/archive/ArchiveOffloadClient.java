@@ -116,7 +116,7 @@ final class ArchiveOffloadClient {
      * fresh install / cleared data.
      */
     static void bootstrapOnLaunch() {
-        if (!SyncPolicy.isServerConfigured() || !bootstrapped.compareAndSet(false, true)) {
+        if (bootstrapped.get() || !SyncPolicy.isServerConfigured() || !bootstrapped.compareAndSet(false, true)) {
             return;
         }
         Utils.runOnBackgroundThread(() -> {
@@ -137,8 +137,7 @@ final class ArchiveOffloadClient {
                 if (token.isEmpty()) return;
 
                 if (SharedYouTubeSettings.ARCHIVE_SYNC_SETTINGS.get()) {
-                    String note = ListeningArchive.queryBlocking(
-                            db -> SettingsSync.syncNow(db, baseUrl, token, appId, deviceName, appVersion));
+                    String note = SettingsSync.syncNow(baseUrl, token, appId, deviceName, appVersion);
                     ListeningArchive.queryBlocking(db -> {
                         db.recordSyncStatus(0L, "Auto-connected (" + SyncPolicy.getStableDeviceId() + ") · " + note);
                         return Boolean.TRUE;
@@ -230,7 +229,48 @@ final class ArchiveOffloadClient {
             throw new IOException("Device token not configured");
         }
 
-        // Step 1: Read pending batch from SQLite on archive IO thread.
+        // Step 1: Cross-device blob dedupe (/v1/blobs/missing).
+        AudioSegmentStore audioStore = StreamAudioCapture.getStore();
+        List<AudioSegmentStore.TrackSummary> stagedTracks = audioStore == null
+                ? List.of() : audioStore.listBestTracksFast();
+        List<ArchiveStore.PendingBlob> offlineRefs = ListeningArchive.queryBlocking(
+                db -> db.readUnsyncedOfflineAudioRefs(50));
+        List<ArchiveStore.PendingThumbnail> pendingThumbs = ListeningArchive.queryBlocking(
+                db -> db.readUnsyncedThumbnails(50));
+
+        JSONArray checkItems = new JSONArray();
+        var offline = new java.util.HashMap<String, ArchiveStore.PendingBlob>();
+        for (var ref : offlineRefs) {
+            var info = OfflineVideoExporter.getOfflineAudioInfo(ref.videoId());
+            if (info == null || info.itag() != ref.itag() || info.length() <= 0) continue;
+            var existing = offline.get(ref.videoId());
+            if (existing == null || AudioItags.rank(ref.itag()) > AudioItags.rank(existing.itag())) {
+                offline.put(ref.videoId(), new ArchiveStore.PendingBlob(ref.videoId(), info.itag(), info.container(),
+                        ref.accountId(), info.length()));
+            }
+        }
+        for (var track : stagedTracks) {
+            var ref = offline.get(track.videoId());
+            if (track.trackKey().isEmpty() && ref != null) {
+                if (!track.complete() || AudioItags.rank(ref.itag()) > AudioItags.rank(track.itag())) continue;
+                offline.remove(track.videoId());
+            }
+            checkItems.put(audioDescriptor(track.videoId(), track.trackKey(), track.itag(), track.complete(), track.captureBytes()));
+        }
+        for (var ref : offline.values()) {
+            checkItems.put(audioDescriptor(ref.videoId(), "", ref.itag(), true, ref.length()));
+        }
+        for (ArchiveStore.PendingThumbnail thumb : pendingThumbs) {
+            checkItems.put(new JSONObject().put("kind", "thumbnail").put("video_id", thumb.videoId()));
+        }
+
+        JSONObject missingResp = postJson(baseUrl + "/v1/blobs/missing", token, appId, deviceName, appVersion,
+                new JSONObject().put("items", checkItems));
+
+        if (!missingResp.optBoolean("ok") || missingResp.optInt("audio_protocol") != 2) {
+            throw new IOException("Track-aware archive server required; staged audio retained");
+        }
+        // Step 2: Read pending batch from SQLite on archive IO thread.
         ArchiveStore.PendingBatch batch = ListeningArchive.queryBlocking(db -> db.readPendingBatch(200));
         int pushedSpans = 0;
         int pushedEvents = 0;
@@ -244,7 +284,10 @@ final class ArchiveOffloadClient {
                     .put("spans", batch.spansJson())
                     .put("events", batch.eventsJson());
             JSONObject resp = postJson(baseUrl + "/v1/events/batch", token, appId, deviceName, appVersion, body);
-            if (!resp.optBoolean("ok", false)) {
+            if (!resp.optBoolean("ok", false) || resp.optInt("schema_version") != 2
+                    || !batch.installationId().equals(resp.optString("installation_id"))
+                    || resp.optInt("accepted_spans", -1) != batch.spans().size()
+                    || resp.optInt("accepted_events", -1) != batch.events().size()) {
                 throw new IOException("Batch ingest rejected");
             }
             pushedSpans = batch.spans().size();
@@ -255,113 +298,63 @@ final class ArchiveOffloadClient {
             });
         }
 
-        // Step 2: Cross-device blob dedupe (/v1/blobs/missing).
-        AudioSegmentStore audioStore = StreamAudioCapture.getStore();
-        List<AudioSegmentStore.TrackSummary> stagedTracks = audioStore == null
-                ? List.of() : audioStore.listBestTracksFast();
-        List<ArchiveStore.PendingBlob> offlineRefs = ListeningArchive.queryBlocking(
-                db -> db.readUnsyncedOfflineAudioRefs(50));
-        List<ArchiveStore.PendingThumbnail> pendingThumbs = ListeningArchive.queryBlocking(
-                db -> db.readUnsyncedThumbnails(50));
-
-        JSONArray checkItems = new JSONArray();
-        Set<String> stagedVideoIds = new HashSet<>();
-        for (AudioSegmentStore.TrackSummary t : stagedTracks) {
-            stagedVideoIds.add(t.videoId());
-            checkItems.put(new JSONObject().put("kind", "audio").put("video_id", t.videoId()));
-        }
-        for (ArchiveStore.PendingBlob ref : offlineRefs) {
-            if (!stagedVideoIds.contains(ref.videoId())) {
-                checkItems.put(new JSONObject().put("kind", "audio").put("video_id", ref.videoId()));
-            }
-        }
-        for (ArchiveStore.PendingThumbnail thumb : pendingThumbs) {
-            checkItems.put(new JSONObject().put("kind", "thumbnail").put("video_id", thumb.videoId()));
-        }
-
-        JSONObject missingResp = postJson(baseUrl + "/v1/blobs/missing", token, appId, deviceName, appVersion,
-                new JSONObject().put("items", checkItems));
-
-        Set<String> missingAudio = new HashSet<>();
+        Set<AudioKey> missingAudio = new HashSet<>(), presentAudio = new HashSet<>();
         Set<String> missingThumbs = new HashSet<>();
-        JSONArray missingArr = missingResp.optJSONArray("missing");
-        if (missingArr != null) {
-            for (int i = 0; i < missingArr.length(); i++) {
-                JSONObject item = missingArr.optJSONObject(i);
-                if (item == null) continue;
-                String kind = item.optString("kind");
-                String vid = item.optString("video_id");
-                if ("audio".equals(kind)) missingAudio.add(vid);
-                else if ("thumbnail".equals(kind)) missingThumbs.add(vid);
+        for (String status : new String[]{"missing", "present"}) {
+            JSONArray descriptors = missingResp.getJSONArray(status);
+            for (int i = 0; i < descriptors.length(); i++) {
+                JSONObject item = descriptors.getJSONObject(i);
+                String vid = item.getString("video_id");
+                if ("audio".equals(item.getString("kind"))) {
+                    ("missing".equals(status) ? missingAudio : presentAudio).add(new AudioKey(vid,
+                            item.getString("track_key"), item.getInt("itag"), item.getBoolean("is_complete")));
+                } else if ("missing".equals(status)) missingThumbs.add(vid);
             }
         }
-        JSONArray knownAudio = missingResp.optJSONArray("known_audio_ids");
-        if (knownAudio != null) {
-            for (int i = 0; i < knownAudio.length(); i++) {
-                String vid = knownAudio.optString(i);
-                if (!vid.isEmpty()) StreamAudioCapture.markServerKnown(vid);
-            }
+        JSONArray known = missingResp.getJSONArray("known_audio");
+        StreamAudioCapture.refreshServerSnapshot();
+        for (int i = 0; i < known.length(); i++) {
+            JSONObject item = known.getJSONObject(i);
+            if (item.optInt("is_complete") == 1) StreamAudioCapture.markServerKnown(
+                    item.getString("video_id"), item.getString("track_key"), item.getInt("itag"));
         }
 
         boolean reclaimOffloaded = SharedYouTubeSettings.ARCHIVE_RECLAIM_OFFLOADED.get();
-        int offloadedAudio = 0;
-        int reclaimedAudio = 0;
-        int offloadedThumbs = 0;
-
-        // Step 3: Offload missing staged audio; mark/reclaim already-known audio.
-        if (audioStore != null) {
-            for (AudioSegmentStore.TrackSummary track : stagedTracks) {
-                String vid = track.videoId();
-                if (!missingAudio.contains(vid)) {
-                    // Already archived from another device!
-                    StreamAudioCapture.markServerKnown(vid);
-                    if (reclaimOffloaded) {
-                        audioStore.deleteVideo(vid);
-                        reclaimedAudio++;
-                    }
-                    ListeningArchive.queryBlocking(db -> {
-                        db.markAudioSynced(vid);
-                        return Boolean.TRUE;
-                    });
-                    continue;
-                }
-                if (offloadedAudio >= MAX_BLOBS_PER_CYCLE) continue;
-                boolean uploaded = uploadStagedAudio(audioStore, track, baseUrl, token, appId, deviceName, appVersion);
-                if (uploaded) {
-                    offloadedAudio++;
-                    StreamAudioCapture.markServerKnown(vid);
-                    if (reclaimOffloaded) {
-                        audioStore.deleteVideo(vid);
-                        reclaimedAudio++;
-                    }
-                    ListeningArchive.queryBlocking(db -> {
-                        db.markAudioSynced(vid);
-                        return Boolean.TRUE;
-                    });
-                }
-            }
-        }
-
-        // Step 3b: Offload missing Smart Downloads offline audio references (read-only).
-        for (ArchiveStore.PendingBlob ref : offlineRefs) {
-            String vid = ref.videoId();
-            if (stagedVideoIds.contains(vid)) continue;
-            if (!missingAudio.contains(vid)) {
-                ListeningArchive.queryBlocking(db -> {
-                    db.markAudioSynced(vid);
-                    return Boolean.TRUE;
-                });
-                continue;
-            }
-            if (offloadedAudio >= MAX_BLOBS_PER_CYCLE) break;
-            if (uploadOfflineAudio(ref, baseUrl, token, appId, deviceName, appVersion)) {
+        int offloadedAudio = 0, reclaimedAudio = 0, offloadedThumbs = 0;
+        for (var track : stagedTracks) {
+            String vid = track.videoId(), variant = track.trackKey();
+            if (variant.isEmpty() && offline.containsKey(vid)) continue;
+            AudioKey lane = new AudioKey(vid, variant, track.itag(), track.complete());
+            if (missingAudio.contains(lane)) {
+                if (offloadedAudio >= MAX_BLOBS_PER_CYCLE ||
+                        !uploadStagedAudio(audioStore, track, baseUrl, token, appId, deviceName, appVersion)) continue;
                 offloadedAudio++;
-                StreamAudioCapture.markServerKnown(vid);
-                ListeningArchive.queryBlocking(db -> {
-                    db.markAudioSynced(vid);
-                    return Boolean.TRUE;
-                });
-            }
+            } else if (!presentAudio.contains(lane)) continue;
+            if (track.complete()) StreamAudioCapture.markServerKnown(vid, variant, track.itag());
+            // Keep partial bases for later progress. They remain first in line for quota eviction.
+            boolean reclaim = reclaimOffloaded && track.complete();
+            if (track.serverAcked() && !reclaim && presentAudio.contains(lane)) continue;
+            if (!audioStore.acknowledge(track, reclaim)) continue;
+            if (reclaim) reclaimedAudio++;
+            if (track.serverAcked()) continue;
+            ListeningArchive.queryBlocking(db -> {
+                db.markAudioSynced(vid, variant, track.itag(), ArchiveStore.SOURCE_STREAM);
+                return Boolean.TRUE;
+            });
+        }
+        for (var ref : offline.values()) {
+            String vid = ref.videoId();
+            AudioKey lane = new AudioKey(vid, "", ref.itag(), true);
+            if (missingAudio.contains(lane)) {
+                if (offloadedAudio >= MAX_BLOBS_PER_CYCLE ||
+                        !uploadOfflineAudio(ref, baseUrl, token, appId, deviceName, appVersion)) continue;
+                offloadedAudio++;
+            } else if (!presentAudio.contains(lane)) continue;
+            StreamAudioCapture.markServerKnown(vid, "", ref.itag());
+            ListeningArchive.queryBlocking(db -> {
+                db.markAudioSynced(vid, "", ref.itag(), ArchiveStore.SOURCE_OFFLINE_CACHE);
+                return Boolean.TRUE;
+            });
         }
 
         // Step 4: Offload missing thumbnails.
@@ -387,8 +380,7 @@ final class ArchiveOffloadClient {
         // Step 5: Sync Morphe settings JSON if enabled.
         String settingsNote = "";
         if (SharedYouTubeSettings.ARCHIVE_SYNC_SETTINGS.get()) {
-            settingsNote = ListeningArchive.queryBlocking(
-                    db -> SettingsSync.syncNow(db, baseUrl, token, appId, deviceName, appVersion));
+            settingsNote = SettingsSync.syncNow(baseUrl, token, appId, deviceName, appVersion);
         }
 
         StringBuilder summary = new StringBuilder();
@@ -406,22 +398,44 @@ final class ArchiveOffloadClient {
         return finalSummary;
     }
 
+    private record AudioKey(String video, String variant, int itag, boolean complete) {}
+
+    private static JSONObject audioDescriptor(String vid, String variant, int itag, boolean complete, long bytes)
+            throws Exception {
+        return new JSONObject().put("kind", "audio").put("video_id", vid).put("track_key", variant)
+                .put("itag", itag).put("is_complete", complete).put("capture_bytes", bytes);
+    }
+
+    private static boolean acknowledged(HttpURLConnection conn, String video, String variant, int itag, boolean complete) throws IOException {
+        if (conn.getResponseCode() != 200) return false;
+        try (InputStream in = conn.getInputStream()) {
+            JSONObject result = new JSONObject(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+            return result.optBoolean("ok") && result.optInt("audio_protocol") == 2
+                    && itag == result.getInt("itag") && complete == result.getBoolean("is_complete")
+                    && video.equals(result.getString("video_id")) && variant.equals(result.getString("track_key"));
+        } catch (org.json.JSONException ex) {
+            throw new IOException("Invalid audio acknowledgment", ex);
+        }
+    }
+
     private static boolean uploadStagedAudio(
             AudioSegmentStore store, AudioSegmentStore.TrackSummary track,
             String baseUrl, String token, String appId, String deviceName, String appVersion
     ) throws IOException {
         boolean[] ok = new boolean[1];
         String accountId = ListeningArchive.currentAccountId();
-        store.exportTrack(track.videoId(), track.itag(), (container, writer) -> {
+        store.exportTrack(track, (container, writer) -> {
             HttpURLConnection conn = openBlobPut(
                     baseUrl + "/v1/blobs/audio/" + track.videoId(),
                     token, appId, deviceName, appVersion, container, track.itag(), "stream", accountId);
+            conn.setRequestProperty("X-Archive-Track", track.trackKey());
+            conn.setRequestProperty("X-Archive-Complete", track.complete() ? "1" : "0");
             try {
-                conn.setChunkedStreamingMode(65536);
+                conn.setFixedLengthStreamingMode(track.captureBytes());
                 try (OutputStream out = conn.getOutputStream()) {
                     writer.writeTo(out);
                 }
-                ok[0] = conn.getResponseCode() == 200;
+                ok[0] = acknowledged(conn, track.videoId(), track.trackKey(), track.itag(), track.complete());
             } finally {
                 conn.disconnect();
             }
@@ -440,11 +454,11 @@ final class ArchiveOffloadClient {
                     token, appId, deviceName, appVersion, container, ref.itag(),
                     ArchiveStore.SOURCE_OFFLINE_CACHE, ref.accountId());
             try {
-                conn.setChunkedStreamingMode(65536);
+                conn.setFixedLengthStreamingMode(ref.length());
                 try (OutputStream out = conn.getOutputStream()) {
                     writer.writeTo(out);
                 }
-                ok[0] = conn.getResponseCode() == 200;
+                ok[0] = acknowledged(conn, ref.videoId(), "", ref.itag(), true);
             } finally {
                 conn.disconnect();
             }

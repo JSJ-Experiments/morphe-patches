@@ -44,6 +44,10 @@ final class PlaybackRanges {
         if (!(speed > 0 && speed <= 32)) return null;
         int next = Math.round(speed * 1000);
         if (next == speedMilli) return null;
+        if (speedMilli == 0 && revision == 0) {
+            speedMilli = next;
+            return null;
+        }
         Range previous = flush(true);
         speedMilli = next;
         return previous;
@@ -97,7 +101,7 @@ final class PlaybackRanges {
         long advance = position - lastPosition;
         Range result = null;
         if (!id.equals(video) || dt <= 0 || dt > 4000 || advance < 0
-                || advance > 4 * dt + 500 || advance == 0) {
+                || advance > Math.max(4000, speedMilli) * dt / 1000 + 500 || advance == 0) {
             if (dirty) result = snapshot();
             // Treat a large wrap as repeat-one, not an ordinary rewind. Scale for short tracks.
             boolean restart = advance < 0 && (clock < skipUntil && position < 3000

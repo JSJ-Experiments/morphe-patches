@@ -58,4 +58,14 @@ public class PlaybackContextTest {
         h.reset();
         assertEquals(-1, h.transition(STATE_PLAYING, 2000, false));
     }
+
+    @Test public void firstSpeedKeepsBaselineAndFastPlaybackCounts() {
+        var r = new PlaybackRanges();
+        r.sample("fast", 0, 0, 0);
+        assertNull(r.speed(8f));
+        var first = r.sample("fast", 8000, 1000, 1000);
+        assertEquals(8000, first.speedMilli());
+        assertEquals(1000, first.elapsed());
+        assertEquals(0, first.from());
+    }
 }

@@ -87,4 +87,16 @@ public class StreamAudioCaptureTest {
         assertFalse(AudioSegmentStore.isSafeVideoId(""));
         assertFalse(AudioSegmentStore.isSafeVideoId(null));
     }
+
+    @Test public void knownTracksSkipOnlyCoveredQualityAndVariant() {
+        StreamAudioCapture.refreshServerSnapshot();
+        StreamAudioCapture.markServerKnown("track", "", 140);
+        assertTrue(StreamAudioCapture.covered("track", "", 249));
+        assertTrue(StreamAudioCapture.covered("track", "", 140));
+        assertFalse(StreamAudioCapture.covered("track", "", 251));
+        assertFalse(StreamAudioCapture.covered("track", "lang=en", 249));
+        assertFalse(StreamAudioCapture.covered("other", "", 249));
+        StreamAudioCapture.refreshServerSnapshot();
+        assertFalse(StreamAudioCapture.covered("track", "", 249));
+    }
 }

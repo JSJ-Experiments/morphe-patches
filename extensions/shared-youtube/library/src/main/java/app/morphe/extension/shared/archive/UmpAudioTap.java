@@ -62,7 +62,7 @@ final class UmpAudioTap {
          * Called on the Cronet/streaming thread; must be fast and non-blocking.
          */
         boolean acceptAudioSegment(String videoId, int itag, boolean isInitSeg,
-                                   long startMs, long durationMs, long contentLength);
+                                   long startMs, long durationMs, long contentLength, String tags);
     }
 
     interface Sink {
@@ -503,8 +503,7 @@ final class UmpAudioTap {
         String videoId = videoIdOff >= 0 && videoIdLen > 0
                 ? new String(data, videoIdOff, videoIdLen, StandardCharsets.UTF_8)
                 : fallbackVideoId;
-        if (videoId == null || videoId.isEmpty()
-                || !filter.acceptAudioSegment(videoId, itag, isInitSeg, startMs, durationMs, contentLength)) {
+        if (videoId == null || videoId.isEmpty()) {
             replaceSlot(headerId, null);
             return;
         }
@@ -518,6 +517,10 @@ final class UmpAudioTap {
             xtags = "";
         }
 
+        if (!filter.acceptAudioSegment(videoId, itag, isInitSeg, startMs, durationMs, contentLength, xtags)) {
+            replaceSlot(headerId, null);
+            return;
+        }
         int initialCap = contentLength > 0 && contentLength <= maxSegmentBytes
                 ? (int) contentLength
                 : INITIAL_SEGMENT_CAPACITY;

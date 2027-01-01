@@ -11,6 +11,8 @@ package app.morphe.extension.shared.patches;
 import static app.morphe.extension.shared.StringRef.str;
 import static app.morphe.extension.shared.patches.AppCheckPatch.IS_YOUTUBE_MUSIC;
 
+import app.morphe.extension.shared.archive.AudioItags;
+
 import android.annotation.SuppressLint;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -362,7 +364,9 @@ public final class OfflineVideoExporter {
             if (preferredItag > 0 && stream.itag() == preferredItag) {
                 return stream;
             }
-            if (best == null || stream.length() > best.length()) {
+            if (preferredItag > 0) continue; // Never upload a fallback under a different quality label.
+            if (best == null || AudioItags.rank(stream.itag()) > AudioItags.rank(best.itag())
+                    || (AudioItags.rank(stream.itag()) == AudioItags.rank(best.itag()) && stream.length() > best.length())) {
                 best = stream;
             }
         }
