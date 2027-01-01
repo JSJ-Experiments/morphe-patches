@@ -296,7 +296,7 @@ public class MicroGStreamSpoofingPatch {
         if (mode == MicroGStreamSpoofing.DISABLED) return "disabled";
         byte[] token = currentToken;
         if (token == null) return microGIncompatible ? "incompatible" : "missing";
-        if (token == rejectedToken) return "rejected";
+        if (Arrays.equals(token, rejectedToken)) return "rejected";
         return mode == MicroGStreamSpoofing.LOCAL ? "local" : "api";
     }
 

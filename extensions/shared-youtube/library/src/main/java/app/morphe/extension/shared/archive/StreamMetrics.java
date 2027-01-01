@@ -18,7 +18,7 @@ final class StreamMetrics {
     private int audio, videoFormat, audioChanges, videoChanges;
     private String tags;
     private boolean differentTracks;
-    private final boolean drc;
+    private boolean drc;
     private long audioMs;
     private int status, errors;
     private long backoff = -1, audioAhead = -1, videoAhead = -1;
@@ -30,7 +30,7 @@ final class StreamMetrics {
         String c = StreamAudioCapture.extractQueryParam(url, "c");
         client = c == null ? null : switch (c) {
             case "ANDROID", "ANDROID_MUSIC", "ANDROID_VR", "ANDROID_CREATOR", "ANDROID_TESTSUITE",
-                 "IOS", "IOS_MUSIC", "WEB", "WEB_REMIX", "MWEB", "TVHTML5", "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> c;
+                 "IOS", "IOS_MUSIC", "WEB", "WEB_REMIX", "MWEB", "VISIONOS", "TVHTML5_SIMPLY", "TVHTML5", "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> c;
             default -> null;
         };
         drc = "1".equals(StreamAudioCapture.extractQueryParam(url, "drc"));
@@ -88,6 +88,15 @@ final class StreamMetrics {
         if (tags != null && !tags.equals(xtags)) differentTracks = true;
         if (audio != 0 && audio != itag) audioChanges++;
         audio = itag;
+        if (!drc && xtags != null && xtags != tags) {
+            for (int i = xtags.indexOf("drc=1"); i >= 0; i = xtags.indexOf("drc=1", i + 5)) {
+                if ((i == 0 || "&;,:".indexOf(xtags.charAt(i - 1)) >= 0)
+                        && (i + 5 == xtags.length() || "&;,:".indexOf(xtags.charAt(i + 5)) >= 0)) {
+                    drc = true;
+                    break;
+                }
+            }
+        }
         tags = xtags;
     }
 
@@ -136,9 +145,6 @@ final class StreamMetrics {
             if (codec != null) out.put("audio_codec", codec);
             if (tags != null && !tags.isEmpty()) {
                 out.put("track_key", AudioItags.trackKey(tags));
-                for (String attr : tags.split("[&;,:]")) {
-                    if ("drc=1".equals(attr)) out.put("drc", true);
-                }
             }
         }
         if (videoFormat > 0) out.put("video_itag", videoFormat).put("video_codec", videoCodec(videoFormat))

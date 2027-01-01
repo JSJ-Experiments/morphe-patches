@@ -135,6 +135,36 @@ final class UmpAudioTap {
     @Nullable private final StreamTelemetry telemetry;
     @Nullable private StreamMetrics metrics;
 
+    // Observations are independent of staging eligibility. Allocate only for sampled audio.
+    private static final class Observation {
+        long id, expected, seen, duration;
+    }
+    private Observation[] observations;
+    private Observation currentObservation;
+
+    private Observation observation(long id) {
+        if (observations != null) {
+            for (Observation o : observations) {
+                if (o != null && o.duration > 0 && o.id == id) return o;
+            }
+        }
+        return null;
+    }
+
+    private void observe(long id, long expected, long duration) {
+        if (observations == null) observations = new Observation[MAX_ACTIVE_SLOTS];
+        for (int i = 0; i < observations.length; i++) {
+            Observation o = observations[i];
+            if (o == null) observations[i] = o = new Observation();
+            if (o.duration > 0) continue;
+            o.id = id;
+            o.expected = expected;
+            o.seen = 0;
+            o.duration = duration;
+            return;
+        }
+    }
+
     private final Filter filter;
     private final Sink sink;
     private final int maxSegmentBytes;
@@ -231,7 +261,10 @@ final class UmpAudioTap {
 
             int avail = end - pos;
             if (metrics != null && partType == PART_MEDIA && mode != MODE_MEDIA_HEADER_ID
-                    && avail > 0 && partRemaining > 0) metrics.media();
+                    && avail > 0 && partRemaining > 0) {
+                metrics.media();
+                if (currentObservation != null) currentObservation.seen += Math.min(avail, partRemaining);
+            }
             switch (mode) {
                 case MODE_SKIP -> {
                     int skip = (int) Math.min(partRemaining, avail);
@@ -259,6 +292,7 @@ final class UmpAudioTap {
                             return;
                         }
                     } else {
+                        if (metrics != null) currentObservation = observation(headerId);
                         ActiveSegment target = getSlot(headerId);
                         if (target != null && !target.aborted) {
                             currentMediaTarget = target;
@@ -297,6 +331,8 @@ final class UmpAudioTap {
      */
     synchronized void reset() {
         metrics = null;
+        observations = null;
+        currentObservation = null;
         if (telemetry != null) telemetry.end();
         for (int i = 0; i < FAST_HEADER_SLOTS; i++) {
             ActiveSegment seg = fastSlots[i];
@@ -391,6 +427,12 @@ final class UmpAudioTap {
     }
 
     private void finishPart() {
+        Observation o = currentObservation;
+        currentObservation = null;
+        if (metrics != null && o != null && o.expected > 0 && o.seen >= o.expected) {
+            if (o.seen == o.expected) metrics.completedAudio(o.duration);
+            o.duration = 0;
+        }
         if (mode == MODE_HEADER) {
             handleMediaHeader(headerScratch, headerScratchLen);
         } else if (mode == MODE_CONTROL) {
@@ -554,6 +596,8 @@ final class UmpAudioTap {
             }
         }
 
+        Observation previous = observation(headerId);
+        if (previous != null) previous.duration = 0;
         if (itag <= 0) {
             itag = formatIdItag;
         }
@@ -586,7 +630,10 @@ final class UmpAudioTap {
             xtags = "";
         }
 
-        if (metrics != null) metrics.audioFormat(videoId, itag, xtags);
+        if (metrics != null) {
+            metrics.audioFormat(videoId, itag, xtags);
+            if (!isInitSeg && durationMs > 0 && contentLength != 0) observe(headerId, contentLength, durationMs);
+        }
         if (!filter.acceptAudioSegment(videoId, itag, isInitSeg, startMs, durationMs, contentLength, xtags)) {
             replaceSlot(headerId, null);
             return;
@@ -612,6 +659,11 @@ final class UmpAudioTap {
         if (headerId < 0) {
             return;
         }
+        Observation o = observation(headerId);
+        if (o != null) {
+            if (metrics != null && o.expected < 0 && o.seen > 0) metrics.completedAudio(o.duration);
+            o.duration = 0;
+        }
         ActiveSegment seg = removeSlot(headerId);
         if (seg != null) {
             releaseSlot(seg, false);
@@ -628,9 +680,6 @@ final class UmpAudioTap {
         }
         if (onlyIfComplete && !seg.isCompleteByContentLength()) {
             return;
-        }
-        if (metrics != null && !seg.isInitSeg && (seg.expectedContentLength <= 0 || seg.isCompleteByContentLength())) {
-            metrics.completedAudio(seg.durationMs);
         }
         byte[] data = seg.buffer;
         seg.buffer = null;

@@ -19,7 +19,7 @@ import app.morphe.extension.shared.spoof.MicroGStreamSpoofingPatch;
  */
 final class StreamTelemetry implements Runnable {
     private static final int LIMIT = 64;
-    private static final long IDLE_MS = 2000, MAX_MS = 30000;
+    private static final long IDLE_MS = 2000, FIRST_BYTE_MS = 8000, MAX_MS = 30000;
     private static boolean cleanupScheduled; // Timer thread only.
     private static final AtomicInteger pending = new AtomicInteger();
     private static final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1, task -> {
@@ -39,6 +39,9 @@ final class StreamTelemetry implements Runnable {
     private final StreamNetwork.Snapshot initialNetwork = StreamNetwork.snapshot();
     // Single writer: either the synchronized UMP parser or a thread-local range reader.
     private volatile boolean writing, sealed, ended;
+    private int drainRetries;
+    private String closeReason;
+    private long closedAt;
     private volatile long lastChunk = -1;
 
     private StreamTelemetry(String url, String transport, String hint) {
@@ -52,31 +55,33 @@ final class StreamTelemetry implements Runnable {
             pending.decrementAndGet();
             return null;
         }
+        boolean submitted = false;
         try {
             StreamTelemetry sample = new StreamTelemetry(url, transport, hint);
             timer.execute(sample::start);
+            submitted = true;
             return sample;
         } catch (RuntimeException ignored) {
-            pending.decrementAndGet();
             return null;
+        } finally {
+            if (!submitted) pending.decrementAndGet();
         }
     }
 
     private void start() {
+        boolean scheduled = false;
         try {
-            if (!valid()) {
-                release();
-                return;
-            }
+            if (!valid()) return;
+            ListeningArchive.ensureLifecycleRegistered();
+            // Drop requests opened before the listener could observe a profile switch.
+            if (profile == null || !valid()) return;
             owner = ListeningArchive.historyAccount();
-            if (owner.isEmpty()) {
-                release();
-                return;
-            }
+            if (owner.isEmpty() || !valid()) return;
             StreamNetwork.register();
             timer.schedule(this, IDLE_MS, TimeUnit.MILLISECONDS);
-        } catch (RuntimeException ignored) {
-            release();
+            scheduled = true;
+        } finally {
+            if (!scheduled) release();
         }
     }
 
@@ -113,42 +118,52 @@ final class StreamTelemetry implements Runnable {
                 && profile == ListeningArchive.profileEpoch() && StreamAudioCapture.isEnabled();
     }
 
+    static long deadline(long started, long last) {
+        return last < 0 ? started + FIRST_BYTE_MS : Math.min(started + MAX_MS, last + IDLE_MS);
+    }
+
     @Override public void run() {
         boolean rescheduled = false;
         try {
             if (!valid()) return;
-            long now = SystemClock.elapsedRealtime();
-            long remaining = metrics.started + MAX_MS - now;
-            long last = lastChunk;
-            if (last >= 0) remaining = Math.min(remaining, last + IDLE_MS - now);
-            if (!ended && remaining > 0 && !sealed) {
-                timer.schedule(this, Math.min(IDLE_MS, remaining), TimeUnit.MILLISECONDS);
-                rescheduled = true;
-                return;
+            if (!sealed) {
+                long now = SystemClock.elapsedRealtime();
+                long until = deadline(metrics.started, lastChunk);
+                boolean finished = ended;
+                if (!finished && now < until) {
+                    timer.schedule(this, until - now, TimeUnit.MILLISECONDS);
+                    rescheduled = true;
+                    return;
+                }
+                // Never block the network reader on serialization or SQLite.
+                sealed = true;
+                closedAt = Math.min(now, until);
+                closeReason = finished ? "end" : closedAt >= metrics.started + MAX_MS ? "limit" : "idle";
             }
-            // Seal before inspecting writing. A reader can never wait on serialization or SQLite.
-            sealed = true;
             if (writing) {
+                if (++drainRetries > 10) return;
                 timer.schedule(this, 10, TimeUnit.MILLISECONDS);
                 rescheduled = true;
                 return;
             }
             if (lastChunk < 0) return;
             JSONObject data = metrics.payload().put("provider_at_open", provider)
-                    .put("sample_end", ended ? "end" : now - metrics.started >= MAX_MS ? "limit" : "idle");
+                    .put("sample_end", closeReason);
             StreamNetwork.Snapshot network = StreamNetwork.snapshot();
             if (initialNetwork != null) data.put("network_at_open", initialNetwork.json());
             if (network != null) {
                 data.put("network_at_sample", network.json());
-                if (initialNetwork != null) data.put("default_network_changes", network.changes() - initialNetwork.changes());
+                if (initialNetwork != null && initialNetwork.registration() == network.registration()) {
+                    data.put("default_network_changes", network.changes() - initialNetwork.changes());
+                }
             }
-            if (MicroGStreamSpoofingPatch.rejectionDuring(metrics.started, lastChunk)) {
+            if (MicroGStreamSpoofingPatch.rejectionDuring(metrics.started, closedAt)) {
                 data.put("app_rejection_observed", true);
             }
             if (!valid()) return;
             String payload = data.toString(), video = metrics.videoId();
             ListeningArchive.execute(false, db -> {
-                if (valid() && owner.equals(ListeningArchive.historyAccount())) {
+                if (owner.equals(ListeningArchive.historyAccount()) && valid()) {
                     db.recordEvent(wall, "stream_sample", video, payload, owner);
                 }
             });

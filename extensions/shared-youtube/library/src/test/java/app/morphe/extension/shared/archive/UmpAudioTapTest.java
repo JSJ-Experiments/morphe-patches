@@ -276,6 +276,45 @@ public class UmpAudioTapTest {
         assertEquals("ATTESTATION_REQUIRED", result.getString("protection"));
     }
 
+    @Test public void observedAudioDoesNotDependOnStorageOrEndAfterExactLength() throws Exception {
+        for (boolean capture : new boolean[]{false, true}) {
+            var sample = new StreamMetrics("", "sabr", null, 0);
+            var tap = new UmpAudioTap((id, itag, init, start, duration, bytes, tags) -> capture,
+                    segment -> assertTrue(capture), 65536, null);
+            var out = new ByteArrayOutputStream();
+            writePart(out, 20, buildMediaHeader(300, "abcdefghijk", 251, null, false, 1, 0, 0, 2000, 4, 0, 0));
+            writePart(out, 21, buildMediaPayload(300, new byte[2]));
+            writePart(out, 20, buildMediaHeader(1, "abcdefghijk", 251, null, false, 2, 0, 0, 3000, -1, 0, 0));
+            writePart(out, 21, buildMediaPayload(1, new byte[3]));
+            writePart(out, 21, buildMediaPayload(300, new byte[2]));
+            writePart(out, 22, buildMediaEnd(1));
+            writePart(out, 22, buildMediaEnd(1));
+            writePart(out, 20, buildMediaHeader(300, "abcdefghijk", 251, null, false, 3, 0, 0, 4000, 1, 0, 0));
+            writePart(out, 21, buildMediaPayload(300, new byte[1]));
+            ByteBuffer buf = ByteBuffer.wrap(out.toByteArray());
+            sample.chunk(buf.limit(), 1000);
+            for (int i = 0; i < buf.limit(); i++) tap.parse(buf, i, i + 1, sample);
+            tap.reset();
+            assertEquals(9.0, sample.payload().getDouble("audio_seconds_per_s"), 0);
+        }
+    }
+
+    @Test public void incompleteEmptyAndInitMediaDoNotCount() throws Exception {
+        var sample = new StreamMetrics("", "sabr", null, 0);
+        var tap = new UmpAudioTap((id, itag, init, start, duration, bytes, tags) -> false,
+                segment -> fail(), 65536, null);
+        var out = new ByteArrayOutputStream();
+        for (int length : new int[]{-1, 0, 2, 4}) {
+            writePart(out, 20, buildMediaHeader(0, "abcdefghijk", 251, null, length == 2,
+                    1, 0, 0, 1000, length, 0, 0));
+            writePart(out, 21, buildMediaPayload(0, new byte[length > 0 ? 2 : 0]));
+            writePart(out, 22, buildMediaEnd(0));
+        }
+        sample.chunk(out.size(), 1000);
+        tap.parse(ByteBuffer.wrap(out.toByteArray()), 0, out.size(), sample);
+        assertFalse(sample.payload().has("audio_seconds_per_s"));
+    }
+
     @Test public void malformedControlsAndUnknownClientAreNotSerialized() throws Exception {
         var sample = new StreamMetrics("https://user@rr3---sn-test.googlevideo.com/path?c=NEVER", "ump", null, 0);
         var tap = new UmpAudioTap((a,b,c,d,e,f,g) -> false, segment -> fail(), 65536, null);

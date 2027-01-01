@@ -442,27 +442,23 @@ public final class StreamAudioCapture {
             }
             String tags = extractQueryParam(url, "xtags");
             if (tags != null) tags = android.net.Uri.decode(tags);
-            if (durationRejectedVideoIds.contains(videoId)) {
-                return;
-            }
+            boolean rejected = durationRejectedVideoIds.contains(videoId);
             long durationMs = parseDurationParamMs(extractQueryParam(url, "dur"));
             long maxMs = getMaxDurationMs();
-            if (durationMs > 0) {
+            if (!rejected && durationMs > 0) {
                 if (knownDurationsMs.size() >= MAX_TRACKED_DURATIONS) knownDurationsMs.clear();
                 knownDurationsMs.put(videoId, durationMs);
                 if (maxMs > 0 && durationMs > maxMs) {
                     rejectForDuration(videoId);
-                    return;
+                    rejected = true;
                 }
-            } else {
+            } else if (!rejected && maxMs > 0) {
                 Long known = knownDurationsMs.get(videoId);
-                if (known != null && maxMs > 0 && known > maxMs) {
-                    return;
-                }
+                rejected = known != null && known > maxMs;
             }
 
             long contentLength = parseLongOrDefault(extractQueryParam(url, "clen"), -1L);
-            boolean capture = !covered(videoId, tags, itag);
+            boolean capture = !rejected && !covered(videoId, tags, itag);
             PlainStreamTap plain = new PlainStreamTap(videoId, itag, rangeStart, contentLength, capture);
             plain.telemetry = StreamTelemetry.open(url, "range", videoId);
             if (!capture && plain.telemetry == null) return;

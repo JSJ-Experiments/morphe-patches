@@ -23,9 +23,10 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
     private StreamNetwork(ConnectivityManager manager) { this.manager = manager; }
 
     private Network previous;
+    private final Object registration = new Object();
     private int changes;
 
-    record Snapshot(String transport, boolean vpn, boolean metered, int down, int up, int signal, int changes) {
+    record Snapshot(String transport, boolean vpn, boolean metered, int down, int up, int signal, int changes, Object registration) {
         JSONObject json() throws JSONException {
             JSONObject out = new JSONObject().put("transport", transport).put("vpn", vpn).put("metered", metered);
             if (down > 0) out.put("estimated_down_kbps", down);
@@ -80,7 +81,7 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
         current = new Snapshot(transport, caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
                 !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
                 caps.getLinkDownstreamBandwidthKbps(), caps.getLinkUpstreamBandwidthKbps(),
-                Build.VERSION.SDK_INT >= 29 ? caps.getSignalStrength() : Integer.MIN_VALUE, changes);
+                Build.VERSION.SDK_INT >= 29 ? caps.getSignalStrength() : Integer.MIN_VALUE, changes, registration);
     }
 
     @Override public synchronized void onLost(Network network) {

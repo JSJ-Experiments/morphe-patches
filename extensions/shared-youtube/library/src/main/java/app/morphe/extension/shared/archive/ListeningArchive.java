@@ -51,7 +51,7 @@ public final class ListeningArchive {
             new ArrayBlockingQueue<>(128));
     private static ArchiveStore store;
     private static Object epoch;
-    private static volatile Object profileEpoch = new Object();
+    private static volatile Object profileEpoch; // Null until primary-account changes are observable.
 
     static Object profileEpoch() { return profileEpoch; }
 
@@ -219,7 +219,7 @@ public final class ListeningArchive {
         return cachedAccountId;
     }
 
-    private static void ensureLifecycleRegistered() {
+    static void ensureLifecycleRegistered() {
         if (!lifecycleRegistered.compareAndSet(false, true)) {
             return;
         }
@@ -235,6 +235,7 @@ public final class ListeningArchive {
             }
             app.getSharedPreferences(APP_PREFERENCES_NAME, Context.MODE_PRIVATE)
                     .registerOnSharedPreferenceChangeListener(accountListener);
+            profileEpoch = new Object();
             app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
                 @Override
                 public void onActivityCreated(@NonNull Activity a, @Nullable Bundle b) {}

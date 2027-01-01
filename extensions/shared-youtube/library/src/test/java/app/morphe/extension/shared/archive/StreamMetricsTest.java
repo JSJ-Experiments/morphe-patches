@@ -40,14 +40,32 @@ public class StreamMetricsTest {
         assertFalse(json.toString().contains("lang="));
     }
 
+    @Test public void deadlinesBoundSilentIdleAndBusyStreams() {
+        assertEquals(9000, StreamTelemetry.deadline(1000, -1));
+        assertEquals(3200, StreamTelemetry.deadline(1000, 1200));
+        assertEquals(31000, StreamTelemetry.deadline(1000, 30500));
+    }
+
+    @Test public void drcSurvivesTrackChangesAndRequiresExactAttribute() throws Exception {
+        for (String client : new String[]{"VISIONOS", "TVHTML5_SIMPLY"}) {
+            var sample = new StreamMetrics("https://example.com/?c=" + client, "sabr", null, 0);
+            sample.audioFormat("abcdefghijk", 251, "notdrc=1&drc=10");
+            assertFalse(sample.payload().has("drc"));
+            sample.audioFormat("abcdefghijk", 251, "a=b;drc=1,c=d");
+            sample.audioFormat("abcdefghijk", 251, "");
+            assertTrue(sample.payload().getBoolean("drc"));
+            assertEquals(client, sample.client);
+        }
+    }
+
     @Test public void networkOutputIsAllowlisted() throws Exception {
-        var wifi = new StreamNetwork.Snapshot("wifi", true, false, 50000, 20000, -64, 7).json();
+        var wifi = new StreamNetwork.Snapshot("wifi", true, false, 50000, 20000, -64, 7, new Object()).json();
         assertTrue(wifi.getBoolean("vpn"));
         assertFalse(wifi.getBoolean("metered"));
         assertEquals(-64, wifi.getInt("wifi_rssi_dbm"));
         assertEquals(50000, wifi.getInt("estimated_down_kbps"));
         assertFalse(wifi.has("changes"));
-        var cell = new StreamNetwork.Snapshot("cellular", false, true, 0, 0, -95, 9).json();
+        var cell = new StreamNetwork.Snapshot("cellular", false, true, 0, 0, -95, 9, new Object()).json();
         assertFalse(cell.has("wifi_rssi_dbm"));
         assertFalse(cell.has("estimated_down_kbps"));
     }
