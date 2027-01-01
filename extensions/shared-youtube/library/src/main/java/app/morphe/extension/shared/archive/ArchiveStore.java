@@ -36,6 +36,8 @@ final class ArchiveStore {
     private static final String META_LAST_SYNC_UTC_MS = "last_sync_utc_ms";
     private static final String META_LAST_SYNC_STATUS = "last_sync_status";
 
+    private final String installationId;
+    private final String session = java.util.UUID.randomUUID() + ":";
     private final SQLiteDatabase db;
     private final File dbFile;
     private long lastSampledDayEpoch = -1;
@@ -64,9 +66,23 @@ final class ArchiveStore {
                 "total_bytes INTEGER,db_bytes INTEGER,audio_bytes INTEGER,art_bytes INTEGER,recorded_ms INTEGER)");
         db.execSQL("CREATE TABLE IF NOT EXISTS sync_meta(key TEXT PRIMARY KEY,value TEXT)");
 
+        // Kept in the no-backup DB, independent of account, server enrollment and settings sync.
+        db.execSQL("INSERT OR IGNORE INTO sync_meta(key,value) VALUES('installation_id',lower(hex(randomblob(16))))");
+        installationId = readMetaString("installation_id");
+
         // Seamless forward migrations for pre-existing databases.
         ensureColumn("spans", "account_id", "TEXT NOT NULL DEFAULT ''");
         ensureColumn("spans", "synced", "INTEGER NOT NULL DEFAULT 0");
+        if (db.getVersion() < 2) {
+            db.beginTransaction();
+            try {
+                for (String sql : TimelineSql.MIGRATE) db.execSQL(sql);
+                db.setVersion(2);
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+        }
         ensureColumn("art", "synced", "INTEGER NOT NULL DEFAULT 0");
         ensureColumn("audio_tracks", "account_id", "TEXT NOT NULL DEFAULT ''");
         ensureColumn("audio_tracks", "synced", "INTEGER NOT NULL DEFAULT 0");
@@ -94,9 +110,13 @@ final class ArchiveStore {
             db.execSQL("UPDATE media SET title=coalesce(nullif(?,''),title)," +
                     "artist=coalesce(nullif(?,''),artist),duration=coalesce(nullif(?,0),duration)," +
                     "last_seen=? WHERE id=?", new Object[]{title, artist, duration, r.started(), r.video()});
-            db.execSQL("INSERT OR REPLACE INTO spans(video,started,from_ms,to_ms,elapsed,account_id,synced) " +
-                            "VALUES(?,?,?,?,?,?,0)",
-                    new Object[]{r.video(), r.started(), r.from(), r.to(), r.elapsed(), safeAccount});
+            String play = session + r.play(), span = session + r.span();
+            int offset = java.util.TimeZone.getDefault().getOffset(r.started()) / 60000;
+            db.execSQL(TimelineSql.INSERT, new Object[]{span, play, r.revision(), play, offset,
+                    r.video(), r.started(), r.from(), r.to(), r.elapsed(), safeAccount});
+            if (r.revision() > 1) {
+                db.execSQL(TimelineSql.REVISE, new Object[]{r.to(), r.elapsed(), r.revision(), span, r.revision()});
+            }
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
@@ -116,9 +136,10 @@ final class ArchiveStore {
                 new Object[]{ts, kind, videoId, payload, safeAccount});
     }
 
-    record SpanKey(String video, long started, long fromMs) {}
+    record SpanKey(String id, int revision) {}
 
     record PendingBatch(
+            String installationId,
             List<String> media,
             List<SpanKey> spans,
             List<Long> events,
@@ -162,15 +183,19 @@ final class ArchiveStore {
         Set<String> referencedVideos = new LinkedHashSet<>();
 
         try (Cursor c = db.rawQuery(
-                "SELECT video,started,from_ms,to_ms,elapsed,account_id FROM spans WHERE synced=0 ORDER BY started ASC LIMIT ?",
+                "SELECT video,started,from_ms,to_ms,elapsed,account_id,span_id,revision,play_id,offset_min FROM spans WHERE synced=0 ORDER BY started ASC LIMIT ?",
                 new String[]{Integer.toString(limit)})) {
             while (c.moveToNext()) {
                 String vid = c.getString(0);
                 long started = c.getLong(1);
                 long fromMs = c.getLong(2);
-                spanKeys.add(new SpanKey(vid, started, fromMs));
+                spanKeys.add(new SpanKey(c.getString(6), c.getInt(7)));
                 referencedVideos.add(vid);
                 spansJson.put(new JSONObject()
+                        .put("span_id", c.getString(6))
+                        .put("revision", c.getInt(7))
+                        .put("play_id", c.getString(8))
+                        .put("offset_min", c.isNull(9) ? null : c.getInt(9))
                         .put("video_id", vid)
                         .put("started_ms", started)
                         .put("from_ms", fromMs)
@@ -216,15 +241,14 @@ final class ArchiveStore {
                 }
             }
         }
-        return new PendingBatch(mediaIds, spanKeys, eventIds, mediaJson, spansJson, eventsJson);
+        return new PendingBatch(installationId, mediaIds, spanKeys, eventIds, mediaJson, spansJson, eventsJson);
     }
 
     void markBatchSynced(PendingBatch batch) {
         db.beginTransaction();
         try {
             for (SpanKey k : batch.spans()) {
-                db.execSQL("UPDATE spans SET synced=1 WHERE video=? AND started=? AND from_ms=?",
-                        new Object[]{k.video(), k.started(), k.fromMs()});
+                db.execSQL(TimelineSql.ACK, new Object[]{k.id(), k.revision()});
             }
             for (Long id : batch.events()) {
                 db.execSQL("UPDATE events SET synced=1 WHERE id=?", new Object[]{id});
@@ -402,18 +426,28 @@ final class ArchiveStore {
         return 0L;
     }
 
-    record Item(String id, String label, long lastSeen, long playedMs, byte[] thumbnail) {}
+    record Item(long seq, String id, String label, long started, Integer offset, long listened, byte[] thumbnail,
+                List<long[]> ranges) {}
 
-    ArrayList<Item> recent(String query) {
+    ArrayList<Item> timeline(String account, String query, long anchor) {
         ArrayList<Item> result = new ArrayList<>();
-        String pattern = "%" + query + "%";
-        try (Cursor c = db.rawQuery("SELECT m.id,title,artist,last_seen,(SELECT sum(elapsed) FROM spans WHERE video=m.id),jpeg " +
-                "FROM media m LEFT JOIN art ON art.id=m.id WHERE title LIKE ? OR artist LIKE ? OR m.id LIKE ? ORDER BY last_seen DESC LIMIT 100",
-                new String[]{pattern, pattern, pattern})) {
+        if (account.isEmpty()) return result;
+        String pattern = "%" + query + "%", seq = Long.toString(anchor);
+        boolean search = anchor == 0;
+        try (Cursor c = db.rawQuery(search ? TimelineSql.SEARCH : TimelineSql.AROUND, search
+                ? new String[]{account, pattern, pattern, pattern}
+                : new String[]{account, account, seq, account, seq})) {
             while (c.moveToNext()) {
-                String label = c.isNull(1) ? c.getString(0) : c.getString(1);
-                if (!c.isNull(2)) label += " — " + c.getString(2);
-                result.add(new Item(c.getString(0), label, c.getLong(3), c.getLong(4), c.getBlob(5)));
+                String label = c.isNull(2) ? c.getString(1) : c.getString(2);
+                if (!c.isNull(3)) label += " — " + c.getString(3);
+                List<long[]> ranges = new ArrayList<>();
+                if (!search) {
+                    try (Cursor r = db.rawQuery(TimelineSql.RANGES, new String[]{c.getString(6)})) {
+                        while (r.moveToNext()) ranges.add(new long[]{r.getLong(0), r.getLong(1)});
+                    }
+                }
+                result.add(new Item(c.getLong(0), c.getString(1), label, c.getLong(4),
+                        c.isNull(5) ? null : c.getInt(5), c.getLong(7), c.getBlob(8), ranges));
             }
         }
         return result;
@@ -463,23 +497,27 @@ final class ArchiveStore {
         if (stream == null) throw new IOException("Cannot open archive");
         try (ZipOutputStream zip = new ZipOutputStream(new BufferedOutputStream(stream))) {
             zip.putNextEntry(new ZipEntry("history.jsonl"));
-            try (Cursor c = db.rawQuery("SELECT video,started,from_ms,to_ms,elapsed,title,artist,duration,account_id " +
+            try (Cursor c = db.rawQuery("SELECT video,started,from_ms,to_ms,elapsed,title,artist,duration,account_id,span_id,play_id,revision,offset_min " +
                     "FROM spans JOIN media ON video=id ORDER BY started", null)) {
                 while (c.moveToNext()) {
                     JSONObject row = new JSONObject().put("app", app).put("video", c.getString(0))
+                            .put("schemaVersion", 2).put("installationId", installationId)
                             .put("startedUtcMs", c.getLong(1)).put("fromMs", c.getLong(2))
                             .put("toMs", c.getLong(3)).put("elapsedMs", c.getLong(4))
                             .put("title", c.getString(5)).put("artist", c.getString(6))
-                            .put("durationMs", c.getLong(7)).put("account", c.getString(8));
+                            .put("durationMs", c.getLong(7)).put("account", c.getString(8))
+                            .put("spanId", c.getString(9)).put("playId", c.getString(10))
+                            .put("revision", c.getInt(11)).put("offsetMin", c.isNull(12) ? null : c.getInt(12));
                     zip.write((row + "\n").getBytes(StandardCharsets.UTF_8));
                 }
             }
             zip.closeEntry();
 
             zip.putNextEntry(new ZipEntry("events.jsonl"));
-            try (Cursor c = db.rawQuery("SELECT ts,kind,video,payload,account_id FROM events ORDER BY ts", null)) {
+            try (Cursor c = db.rawQuery("SELECT ts,kind,video,payload,account_id,id FROM events ORDER BY ts", null)) {
                 while (c.moveToNext()) {
                     JSONObject row = new JSONObject().put("app", app).put("tsUtcMs", c.getLong(0))
+                            .put("schemaVersion", 2).put("installationId", installationId).put("eventId", c.getLong(5))
                             .put("kind", c.getString(1)).put("video", c.getString(2))
                             .put("payload", c.getString(3)).put("account", c.getString(4));
                     zip.write((row + "\n").getBytes(StandardCharsets.UTF_8));

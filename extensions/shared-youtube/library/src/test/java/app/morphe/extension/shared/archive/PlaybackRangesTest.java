@@ -9,10 +9,10 @@ public class PlaybackRangesTest {
     @Test public void seekDoesNotCountUnheardInterval() {
         PlaybackRanges s = new PlaybackRanges();
         assertNull(s.sample("a", 5000, 0, 10000));
-        assertEquals(new PlaybackRanges.Range("a", 10000, 5000, 6000, 1000), s.sample("a", 6000, 1000, 11000));
+        assertEquals(new PlaybackRanges.Range("a", 10000, 5000, 6000, 1000, 1, 1, 1), s.sample("a", 6000, 1000, 11000));
         assertNull(s.sample("a", 7000, 2000, 12000));
-        assertEquals(new PlaybackRanges.Range("a", 10000, 5000, 7000, 2000), s.sample("a", 99000, 3000, 13000));
-        assertEquals(new PlaybackRanges.Range("a", 13000, 99000, 100000, 1000), s.sample("a", 100000, 4000, 14000));
+        assertEquals(new PlaybackRanges.Range("a", 10000, 5000, 7000, 2000, 1, 1, 2), s.sample("a", 99000, 3000, 13000));
+        assertEquals(new PlaybackRanges.Range("a", 13000, 99000, 100000, 1000, 1, 2, 1), s.sample("a", 100000, 4000, 14000));
     }
 
     @Test public void pausesRepeatsAndSwitchesHaveSeparateSpans() {
@@ -72,7 +72,7 @@ public class PlaybackRangesTest {
 
         // App moves to background (endSpan=false): flushes immediately WITHOUT breaking active span.
         PlaybackRanges.Range bg = s.flush(false);
-        assertEquals(new PlaybackRanges.Range("a", 1000, 0, 3000, 3000), bg);
+        assertEquals(new PlaybackRanges.Range("a", 1000, 0, 3000, 3000, 1, 1, 2), bg);
         assertFalse(s.isDirty());
         assertNull(s.flush(false));
 
@@ -80,13 +80,13 @@ public class PlaybackRangesTest {
         assertNull(s.sample("a", 4000, 4000, 5000));
         // Playback pauses (endSpan=true): flushes and ends span so resume starts a fresh span.
         PlaybackRanges.Range paused = s.flush(true);
-        assertEquals(new PlaybackRanges.Range("a", 1000, 0, 4000, 4000), paused);
+        assertEquals(new PlaybackRanges.Range("a", 1000, 0, 4000, 4000, 1, 1, 3), paused);
         assertNull(s.activeVideo());
 
         // Resume at 4s -> 5s starts a fresh span starting at wall=10000, from=4000.
         assertNull(s.sample("a", 4000, 9000, 10000));
         PlaybackRanges.Range resumed = s.sample("a", 5000, 10000, 11000);
-        assertEquals(new PlaybackRanges.Range("a", 10000, 4000, 5000, 1000), resumed);
+        assertEquals(new PlaybackRanges.Range("a", 10000, 4000, 5000, 1000, 1, 2, 1), resumed);
     }
 
     @Test public void formatsAccountIdentifiersSafely() {

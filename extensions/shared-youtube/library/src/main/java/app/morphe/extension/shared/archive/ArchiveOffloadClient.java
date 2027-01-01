@@ -238,6 +238,8 @@ final class ArchiveOffloadClient {
         if (!batch.spans().isEmpty() || !batch.events().isEmpty() || !batch.media().isEmpty()) {
             JSONObject body = new JSONObject()
                     .put("app_id", appId)
+                    .put("schema_version", 2)
+                    .put("installation_id", batch.installationId())
                     .put("media", batch.mediaJson())
                     .put("spans", batch.spansJson())
                     .put("events", batch.eventsJson());

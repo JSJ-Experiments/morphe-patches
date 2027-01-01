@@ -649,7 +649,9 @@ The ID of the video you watch is sent to the Return YouTube Dislike API, and you
     <string name="morphe_archive_sync_now_summary">Immediately offload pending audio, history and sync Morphe settings with your server</string>
     <string name="morphe_archive_refresh">Refresh</string>
     <string name="morphe_archive_recent_title">Find a past play</string>
-    <string name="morphe_archive_recent_summary">Search titles, artists or video IDs and reopen a result</string>
+    <string name="morphe_archive_recent_summary">Search by title, artist or video ID to see nearby plays on this device</string>
+    <string name="morphe_archive_around">Nearby plays</string>
+    <string name="morphe_archive_legacy">Earlier history · individual range</string>
     <string name="morphe_archive_audio_title">Save streamed audio passively</string>
     <string name="morphe_archive_audio_summary">Reuse audio already streamed during playback without extra downloads. Reads Smart Downloads cache when available</string>
     <string name="morphe_archive_audio_max_mb_title">Audio staging cache limit (MB)</string>

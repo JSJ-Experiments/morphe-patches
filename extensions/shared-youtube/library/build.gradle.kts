@@ -29,6 +29,7 @@ dependencies {
     implementation(libs.protobuf.javalite)
     implementation(libs.quackjs.java)
     testImplementation(libs.junit)
+    testImplementation("org.xerial:sqlite-jdbc:3.47.2.0")
     testImplementation(libs.json)
     // The shared extension is always added along with this one.
     compileOnly(libs.morphe.extensions.library)

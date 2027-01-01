@@ -29,6 +29,7 @@ import java.util.Date;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.innertube.utils.AuthUtils;
 import app.morphe.extension.shared.patches.AppCheckPatch;
 import app.morphe.extension.shared.settings.preference.AbstractPreferenceFragment;
 
@@ -203,13 +204,19 @@ public final class ArchivePreference extends Preference {
         query.setSingleLine(true);
         query.setHint(getSummary());
         new AlertDialog.Builder(getContext()).setTitle(getTitle()).setView(query)
-                .setPositiveButton(android.R.string.search_go, (d, i) -> results(query.getText().toString().trim()))
+                .setPositiveButton(android.R.string.search_go, (d, i) -> results(query.getText().toString().trim(), 0))
                 .setNegativeButton(android.R.string.cancel, null).show();
     }
 
-    private void results(String query) {
+    private static boolean sameProfile(Object epoch) {
+        return epoch == AuthUtils.getAccountEpoch() && !AuthUtils.isIncognito();
+    }
+
+    private void results(String query, long anchor) {
+        Object epoch = AuthUtils.getAccountEpoch();
         ListeningArchive.execute(true, db -> {
-            var items = db.recent(query);
+            String account = ListeningArchive.historyAccount();
+            var items = db.timeline(account, query, anchor);
             String[] labels = new String[items.size()];
             BitmapDrawable[] covers = new BitmapDrawable[items.size()];
             DateFormat date = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT);
@@ -217,8 +224,16 @@ public final class ArchivePreference extends Preference {
             options.inSampleSize = 4;
             for (int i = 0; i < items.size(); i++) {
                 var item = items.get(i);
-                labels[i] = item.label() + "\n" + date.format(new Date(item.lastSeen()))
-                        + "  ·  " + DateUtils.formatElapsedTime(item.playedMs() / 1000);
+                int offset = item.offset() == null ? 0 : item.offset();
+                date.setTimeZone(new java.util.SimpleTimeZone(offset * 60000, "recorded"));
+                labels[i] = (anchor == item.seq() ? "▶ " : "") + item.label() + "\n"
+                        + date.format(new Date(item.started()))
+                        + " · " + DateUtils.formatElapsedTime(item.listened() / 1000)
+                        + (item.offset() == null ? " UTC · " + str("morphe_archive_legacy") : "");
+                if (!item.ranges().isEmpty()) {
+                    labels[i] += "\n" + rangeLabel(item.ranges().get(0))
+                            + (item.ranges().size() > 1 ? " …" : "");
+                }
                 byte[] jpeg = item.thumbnail();
                 if (jpeg != null) {
                     var bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, options);
@@ -226,20 +241,27 @@ public final class ArchivePreference extends Preference {
                 }
             }
             Utils.runOnMainThread(() -> {
-                if (getPreferenceManager() == null) return;
+                if (getPreferenceManager() == null || !sameProfile(epoch)) return;
                 try {
-                    AlertDialog.Builder dialog = new AlertDialog.Builder(getContext()).setTitle(getTitle());
+                    AlertDialog.Builder dialog = new AlertDialog.Builder(getContext()).setTitle(anchor == 0
+                            ? getTitle() : str("morphe_archive_around") + " · " + android.os.Build.MODEL
+                            + " · " + (AppCheckPatch.IS_YOUTUBE_MUSIC ? "YouTube Music" : "YouTube"));
                     if (items.isEmpty()) dialog.setMessage(str("morphe_archive_empty"));
                     else dialog.setAdapter(new ArrayAdapter<String>(getContext(), android.R.layout.simple_list_item_1, labels) {
                         @Override public View getView(int index, View view, ViewGroup parent) {
                             TextView row = (TextView) super.getView(index, view, parent);
                             row.setSingleLine(false);
-                            row.setMaxLines(3);
+                            row.setMaxLines(5);
                             row.setCompoundDrawablesRelativeWithIntrinsicBounds(covers[index], null, null, null);
                             row.setCompoundDrawablePadding(16);
                             return row;
                         }
-                    }, (d, i) -> open(items.get(i).id()));
+                    }, (d, i) -> {
+                        if (!sameProfile(epoch)) return;
+                        var item = items.get(i);
+                        if (anchor == 0) results(query, item.seq());
+                        else chooseRange(item, epoch);
+                    });
                     dialog.setNegativeButton(android.R.string.cancel, null).show();
                 } catch (RuntimeException ex) {
                     ListeningArchive.notifyUser(false);
@@ -248,11 +270,32 @@ public final class ArchivePreference extends Preference {
         });
     }
 
-    private void open(String id) {
+    private static String rangeLabel(long[] range) {
+        return DateUtils.formatElapsedTime(range[0] / 1000) + " – "
+                + DateUtils.formatElapsedTime(range[1] / 1000);
+    }
+
+    private void chooseRange(ArchiveStore.Item item, Object epoch) {
+        var ranges = item.ranges();
+        if (ranges.size() == 1) {
+            open(item.id(), ranges.get(0)[0]);
+            return;
+        }
+        String[] labels = new String[Math.min(12, ranges.size())];
+        for (int i = 0; i < labels.length; i++) labels[i] = rangeLabel(ranges.get(i));
+        if (ranges.size() > labels.length) labels[labels.length - 1] += " …";
+        new AlertDialog.Builder(getContext()).setTitle(item.label())
+                .setItems(labels, (d, i) -> {
+                    if (sameProfile(epoch)) open(item.id(), ranges.get(i)[0]);
+                })
+                .setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    private void open(String id, long position) {
         try {
             Context context = getContext();
             String host = AppCheckPatch.IS_YOUTUBE_MUSIC ? "music.youtube.com" : "www.youtube.com";
-            context.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://" + host + "/watch?v=" + id))
+            context.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://" + host + "/watch?v=" + Uri.encode(id) + "&t=" + position / 1000 + "s"))
                     .setPackage(context.getPackageName()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         } catch (RuntimeException ex) {
             ListeningArchive.notifyUser(false);

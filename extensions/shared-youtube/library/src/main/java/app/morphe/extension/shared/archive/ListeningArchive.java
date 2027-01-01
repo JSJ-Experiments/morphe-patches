@@ -191,12 +191,15 @@ public final class ListeningArchive {
         }
     }
 
+    static String historyAccount() {
+        if (AuthUtils.isIncognito()) return "";
+        String resolved = resolveCurrentAccountId();
+        return resolved == null ? "" : resolved;
+    }
+
     static synchronized String currentAccountId() {
-        Object account = AuthUtils.getAccountEpoch();
-        if (account != epoch || cachedAccountId.isEmpty()) {
-            String resolved = resolveCurrentAccountId();
-            cachedAccountId = resolved == null ? "" : resolved;
-        }
+        // Only recording() can replace the cached owner after flushing the old play.
+        if (AuthUtils.getAccountEpoch() != epoch || cachedAccountId.isEmpty()) return historyAccount();
         return cachedAccountId;
     }
 
@@ -308,6 +311,7 @@ public final class ListeningArchive {
         // Event-driven flush: track changed in MediaSession metadata.
         if (BaseVideoInformation.isVideoId(resolvedId) && !current.isEmpty() && !resolvedId.equals(current)) {
             flushLocked(true, false);
+            ranges.reset();
         }
         metadata = new Metadata(resolvedId,
                 text(data.getString(MediaMetadata.METADATA_KEY_TITLE)),
@@ -321,6 +325,7 @@ public final class ListeningArchive {
     public static synchronized void onPlaybackState(@Nullable PlaybackState state) {
         if (state == null) {
             flushLocked(true, true);
+            ranges.reset();
             return;
         }
         int s = state.getState();
@@ -328,12 +333,16 @@ public final class ListeningArchive {
             case PlaybackState.STATE_PAUSED -> flushLocked(true, false);
             case PlaybackState.STATE_STOPPED, PlaybackState.STATE_NONE, PlaybackState.STATE_ERROR -> {
                 flushLocked(true, true);
+                ranges.reset();
                 ArchiveOffloadClient.scheduleAutoOffload();
             }
             case PlaybackState.STATE_SKIPPING_TO_NEXT,
                  PlaybackState.STATE_SKIPPING_TO_PREVIOUS,
-                 PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM,
-                 PlaybackState.STATE_FAST_FORWARDING,
+                 PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM -> {
+                flushLocked(true, false);
+                ranges.reset();
+            }
+            case PlaybackState.STATE_FAST_FORWARDING,
                  PlaybackState.STATE_REWINDING -> flushLocked(true, false);
             case PlaybackState.STATE_BUFFERING, PlaybackState.STATE_PLAYING -> {
                 long statePos = state.getPosition();
@@ -377,6 +386,12 @@ public final class ListeningArchive {
             return;
         }
         long now = SystemClock.elapsedRealtime();
+        // Repeat-one may wrap without a MediaSession skip. Ordinary backwards seeks stay in the play.
+        if (video.equals(current) && duration > 5000 && ranges.lastPosition() >= duration - 1500
+                && position < 1000) {
+            flushLocked(true, false);
+            ranges.reset();
+        }
         PlaybackRanges.Range range = ranges.sample(video, position, now, System.currentTimeMillis());
         if (range != null && !video.equals(range.video())) persist(range, cachedAccountId);
         if (!video.equals(current)) {

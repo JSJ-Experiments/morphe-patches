@@ -4,13 +4,20 @@ import androidx.annotation.Nullable;
 
 /** Main-thread sampler. A seek is a discontinuity, not listening time. */
 final class PlaybackRanges {
-    record Range(String video, long started, long from, long to, long elapsed) {}
+    record Range(String video, long started, long from, long to, long elapsed,
+                 long play, long span, int revision) {}
+
+    // Process-local counters. The store namespaces them off the playback thread.
+    private long play, span;
+    private int revision;
+    private String playVideo;
 
     private String video;
     private long lastTick, lastPosition, started, from, elapsed, lastFlush;
     private boolean dirty;
 
     void reset() {
+        playVideo = null;
         video = null;
         dirty = false;
     }
@@ -56,6 +63,12 @@ final class PlaybackRanges {
         if (!id.equals(video) || dt <= 0 || dt > 4000 || advance < 0
                 || advance > 4 * dt + 500 || advance == 0) {
             if (dirty) result = snapshot();
+            if (!id.equals(playVideo)) {
+                playVideo = id;
+                play++;
+            }
+            span++;
+            revision = 0;
             video = id;
             started = wall;
             from = position;
@@ -77,6 +90,6 @@ final class PlaybackRanges {
     }
 
     private Range snapshot() {
-        return new Range(video, started, from, lastPosition, elapsed);
+        return new Range(video, started, from, lastPosition, elapsed, play, span, ++revision);
     }
 }
