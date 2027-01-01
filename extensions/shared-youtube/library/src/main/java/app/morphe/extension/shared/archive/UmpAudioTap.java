@@ -10,7 +10,7 @@ import java.util.Map;
 
 /**
  * Read-only, zero-allocation-on-video streaming UMP parser that captures audio-only media
- * segments while skipping all video and control parts without copying bytes or allocating
+ * segments while skipping video payloads without copying bytes or allocating
  * {@link ByteBuffer} views or {@link String}s.
  *
  * <p>Preserves {@code chunk}'s position and limit across every call and handles arbitrary
@@ -20,6 +20,9 @@ final class UmpAudioTap {
     static final int PART_MEDIA_HEADER = 20;
     static final int PART_MEDIA = 21;
     static final int PART_MEDIA_END = 22;
+    static final int PART_POLICY = 35;
+    static final int PART_ERROR = 44;
+    static final int PART_PROTECTION = 58;
 
     // MediaHeader protobuf field numbers.
     private static final int FIELD_HEADER_ID = 1;
@@ -128,6 +131,9 @@ final class UmpAudioTap {
     private static final int MODE_MEDIA_HEADER_ID = 2;
     private static final int MODE_MEDIA_PAYLOAD = 3;
     private static final int MODE_MEDIA_END = 4;
+    private static final int MODE_CONTROL = 5;
+    @Nullable private final StreamTelemetry telemetry;
+    @Nullable private StreamMetrics metrics;
 
     private final Filter filter;
     private final Sink sink;
@@ -159,6 +165,12 @@ final class UmpAudioTap {
     private ActiveSegment currentMediaTarget;
 
     UmpAudioTap(Filter filter, Sink sink, int maxSegmentBytes, @Nullable String fallbackVideoId) {
+        this(filter, sink, maxSegmentBytes, fallbackVideoId, null);
+    }
+
+    UmpAudioTap(Filter filter, Sink sink, int maxSegmentBytes, @Nullable String fallbackVideoId,
+                @Nullable StreamTelemetry telemetry) {
+        this.telemetry = telemetry;
         this.filter = filter;
         this.sink = sink;
         this.maxSegmentBytes = Math.max(64 * 1024, Math.min(MAX_IN_FLIGHT_BYTES, maxSegmentBytes));
@@ -183,6 +195,16 @@ final class UmpAudioTap {
         if (chunk == null || start >= end) {
             return;
         }
+        StreamMetrics sample = telemetry == null ? null : telemetry.begin(end - start);
+        try {
+            parse(chunk, start, end, sample);
+        } finally {
+            if (sample != null) telemetry.finishChunk();
+        }
+    }
+
+    void parse(ByteBuffer chunk, int start, int end, @Nullable StreamMetrics sample) {
+        metrics = sample;
         int pos = start;
         while (pos < end) {
             if (partType < 0) {
@@ -208,13 +230,15 @@ final class UmpAudioTap {
             }
 
             int avail = end - pos;
+            if (metrics != null && partType == PART_MEDIA && mode != MODE_MEDIA_HEADER_ID
+                    && avail > 0 && partRemaining > 0) metrics.media();
             switch (mode) {
                 case MODE_SKIP -> {
                     int skip = (int) Math.min(partRemaining, avail);
                     pos += skip;
                     partRemaining -= skip;
                 }
-                case MODE_HEADER, MODE_MEDIA_END -> {
+                case MODE_HEADER, MODE_MEDIA_END, MODE_CONTROL -> {
                     int count = (int) Math.min(partRemaining, avail);
                     copyFromBuffer(chunk, pos, headerScratch, headerScratchLen, count);
                     pos += count;
@@ -272,6 +296,8 @@ final class UmpAudioTap {
      * Flushes any complete in-flight segments and resets all parser and buffer state.
      */
     synchronized void reset() {
+        metrics = null;
+        if (telemetry != null) telemetry.end();
         for (int i = 0; i < FAST_HEADER_SLOTS; i++) {
             ActiveSegment seg = fastSlots[i];
             if (seg != null) {
@@ -348,6 +374,9 @@ final class UmpAudioTap {
             } else {
                 mode = MODE_SKIP;
             }
+        } else if (metrics != null && (partType == PART_POLICY || partType == PART_PROTECTION)
+                && partRemaining > 0 && partRemaining <= INITIAL_HEADER_BUF) {
+            mode = MODE_CONTROL;
         } else if (partType == PART_MEDIA) {
             mode = partRemaining > 0 ? MODE_MEDIA_HEADER_ID : MODE_SKIP;
         } else if (partType == PART_MEDIA_END) {
@@ -364,6 +393,10 @@ final class UmpAudioTap {
     private void finishPart() {
         if (mode == MODE_HEADER) {
             handleMediaHeader(headerScratch, headerScratchLen);
+        } else if (mode == MODE_CONTROL) {
+            readControl();
+        } else if (partType == PART_ERROR && metrics != null) {
+            metrics.error(); // Never copy or log the error body.
         } else if (mode == MODE_MEDIA_END) {
             handleMediaEnd(headerScratch, headerScratchLen);
         }
@@ -372,6 +405,41 @@ final class UmpAudioTap {
         mode = MODE_SKIP;
         currentMediaTarget = null;
         headerScratchLen = 0;
+    }
+
+    /** Read only status and timing integers; discard unknown fields, including opaque tokens. */
+    private void readControl() {
+        long one = -1, two = -1, four = -1;
+        int pos = 0, len = headerScratchLen;
+        while (pos < len) {
+            long tag = readProtoVarint(headerScratch, pos, len);
+            if (tag < 8 || tag > Integer.MAX_VALUE) return;
+            pos = protoPos;
+            switch ((int) tag & 7) {
+                case WIRE_VARINT -> {
+                    long value = readProtoVarint(headerScratch, pos, len);
+                    if (protoPos < 0) return;
+                    pos = protoPos;
+                    if (value < 0 || value > Integer.MAX_VALUE) continue;
+                    switch ((int) (tag >>> 3)) {
+                        case 1 -> one = value;
+                        case 2 -> two = value;
+                        case 4 -> four = value;
+                    }
+                }
+                case WIRE_LEN_DELIM -> {
+                    long size = readProtoVarint(headerScratch, pos, len);
+                    if (protoPos < 0 || size < 0 || size > len - protoPos) return;
+                    pos = protoPos + (int) size;
+                }
+                case WIRE_32BIT -> pos += 4;
+                case WIRE_64BIT -> pos += 8;
+                default -> { return; }
+            }
+        }
+        if (pos != len || metrics == null) return;
+        if (partType == PART_PROTECTION) metrics.protection(one);
+        else metrics.policy(one, two, four);
     }
 
     private void ensureHeaderScratch(int size) {
@@ -495,6 +563,7 @@ final class UmpAudioTap {
 
         // Fast exit for video itags: zero String allocations, clear any stale slot.
         String container = AudioItags.containerForItag(itag);
+        if (container == null && metrics != null) metrics.videoFormat(itag);
         if (container == null || compression == COMPRESSION_GZIP || contentLength > maxSegmentBytes) {
             replaceSlot(headerId, null);
             return;
@@ -517,6 +586,7 @@ final class UmpAudioTap {
             xtags = "";
         }
 
+        if (metrics != null) metrics.audioFormat(videoId, itag, xtags);
         if (!filter.acceptAudioSegment(videoId, itag, isInitSeg, startMs, durationMs, contentLength, xtags)) {
             replaceSlot(headerId, null);
             return;
@@ -558,6 +628,9 @@ final class UmpAudioTap {
         }
         if (onlyIfComplete && !seg.isCompleteByContentLength()) {
             return;
+        }
+        if (metrics != null && !seg.isInitSeg && (seg.expectedContentLength <= 0 || seg.isCompleteByContentLength())) {
+            metrics.completedAudio(seg.durationMs);
         }
         byte[] data = seg.buffer;
         seg.buffer = null;

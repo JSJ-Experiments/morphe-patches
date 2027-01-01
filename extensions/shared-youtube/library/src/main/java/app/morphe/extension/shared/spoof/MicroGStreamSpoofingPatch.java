@@ -148,6 +148,13 @@ public class MicroGStreamSpoofingPatch {
      */
     @Nullable
     private static volatile byte[] rejectedToken;
+    private static volatile long lastRejectionMs = -1;
+
+    /** An app-wide observation, not proof that a particular concurrent request failed. */
+    public static boolean rejectionDuring(long start, long end) {
+        long time = lastRejectionMs;
+        return time >= start && time <= end;
+    }
 
     /**
      * If the installed MicroG does not have the services of {@link MicroGStreamSpoofing}.
@@ -278,8 +285,19 @@ public class MicroGStreamSpoofingPatch {
      * Safe to call from any thread, and often.
      */
     public static void onTokenRejected() {
+        lastRejectionMs = android.os.SystemClock.elapsedRealtime();
         rejectedToken = currentToken;
         showFailingDialog();
+    }
+
+    /** Allowlisted state only. No credentials or challenge data leave this class. */
+    public static String archiveProviderState() {
+        MicroGStreamSpoofing mode = SharedYouTubeSettings.MICROG_STREAM_SPOOFING.get();
+        if (mode == MicroGStreamSpoofing.DISABLED) return "disabled";
+        byte[] token = currentToken;
+        if (token == null) return microGIncompatible ? "incompatible" : "missing";
+        if (token == rejectedToken) return "rejected";
+        return mode == MicroGStreamSpoofing.LOCAL ? "local" : "api";
     }
 
     /**

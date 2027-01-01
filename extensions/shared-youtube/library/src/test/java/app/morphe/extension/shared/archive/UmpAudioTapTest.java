@@ -228,4 +228,71 @@ public class UmpAudioTapTest {
         assertEquals(AudioItags.CONTAINER_M4A, captured.get(0).container());
         assertArrayEquals(aacBytes, Arrays.copyOf(captured.get(0).data(), captured.get(0).length()));
     }
+
+    @Test public void fragmentedTelemetryDoesNotRetainSecretsOrChangeVideoSkipping() throws Exception {
+        var metrics = new StreamMetrics("https://rr3---sn-test.googlevideo.com/videoplayback?c=ANDROID&secret=NEVER",
+                "sabr", null, 100);
+        var tap = new UmpAudioTap((id, itag, init, start, duration, bytes, tags) -> true,
+                segment -> {}, 65536, null);
+        var parts = new ByteArrayOutputStream();
+        writePart(parts, 58, new byte[]{8, 2, 18, 2, 1, 2});
+        writePart(parts, 58, new byte[]{8, 3});
+        writePart(parts, 58, new byte[]{8, 1});
+        writePart(parts, 35, new byte[]{8, 100, 16, 77, 32, 55});
+        writePart(parts, 44, "NEVER".getBytes(StandardCharsets.UTF_8));
+        writePart(parts, 20, buildMediaHeader(2, "abcdefghijk", 248, null, false, 0, 0, 0, 5000, 10, 0, 0));
+        writePart(parts, 21, buildMediaPayload(2, new byte[10]));
+        for (int itag : new int[]{249, 251}) {
+            writePart(parts, 20, buildMediaHeader(1, "abcdefghijk", itag, "lang=NEVER&drc=1",
+                    false, 1, 0, 0, 5000, 5, 0, 0));
+            writePart(parts, 21, buildMediaPayload(1, new byte[5]));
+            writePart(parts, 22, buildMediaEnd(1));
+        }
+        byte[] raw = parts.toByteArray();
+        ByteBuffer buf = ByteBuffer.allocateDirect(raw.length);
+        buf.put(raw).flip();
+        for (int i = 0; i < raw.length; i++) {
+            metrics.chunk(1, 123 + i);
+            tap.parse(buf, i, i+1, metrics);
+        }
+        assertEquals(0, buf.position());
+        var result = metrics.payload();
+        assertEquals("abcdefghijk", metrics.videoId());
+        assertEquals("rr3---sn-test.googlevideo.com", result.getString("edge"));
+        assertEquals("ANDROID", result.getString("client"));
+        assertFalse(result.toString().contains("NEVER"));
+        assertEquals(23, result.getInt("ttfb_ms"));
+        assertTrue(result.getLong("first_media_ms") > 23);
+        assertEquals(raw.length, result.getInt("bytes"));
+        assertEquals(10000.0 / (raw.length + 22), result.getDouble("audio_seconds_per_s"), 0.001);
+        assertEquals(1, result.getInt("audio_changes"));
+        assertEquals(251, result.getInt("audio_itag"));
+        assertEquals(248, result.getInt("video_itag"));
+        assertTrue(result.getBoolean("drc"));
+        assertEquals(100, result.getInt("audio_readahead_ms"));
+        assertEquals(77, result.getInt("video_readahead_ms"));
+        assertEquals(55, result.getInt("backoff_ms"));
+        assertEquals(1, result.getInt("sabr_errors"));
+        assertEquals("ATTESTATION_REQUIRED", result.getString("protection"));
+    }
+
+    @Test public void malformedControlsAndUnknownClientAreNotSerialized() throws Exception {
+        var sample = new StreamMetrics("https://user@rr3---sn-test.googlevideo.com/path?c=NEVER", "ump", null, 0);
+        var tap = new UmpAudioTap((a,b,c,d,e,f,g) -> false, segment -> fail(), 65536, null);
+        var parts = new ByteArrayOutputStream();
+        writePart(parts, 35, new byte[]{8, 42, 18, 127});
+        writePart(parts, 58, new byte[513]);
+        writePart(parts, 44, new byte[0]);
+        byte[] raw = parts.toByteArray();
+        sample.chunk(raw.length, 0);
+        tap.parse(ByteBuffer.wrap(raw), 0, raw.length, sample);
+        var result = sample.payload();
+        assertFalse(result.has("edge"));
+        assertFalse(result.has("client"));
+        assertFalse(result.has("audio_readahead_ms"));
+        assertFalse(result.has("protection"));
+        assertFalse(result.has("kb_per_s"));
+        assertFalse(result.has("first_media_ms"));
+        assertEquals(1, result.getInt("sabr_errors"));
+    }
 }

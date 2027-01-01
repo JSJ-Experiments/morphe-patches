@@ -51,10 +51,15 @@ public final class ListeningArchive {
             new ArrayBlockingQueue<>(128));
     private static ArchiveStore store;
     private static Object epoch;
+    private static volatile Object profileEpoch = new Object();
+
+    static Object profileEpoch() { return profileEpoch; }
+
     // SharedPreferences holds listeners weakly. A primary-account switch need not change pageId.
     private static final SharedPreferences.OnSharedPreferenceChangeListener accountListener = (prefs, key) -> {
         if (key == null || APP_PREFERENCES_ACCOUNT_NAME_KEY.equals(key)) {
             synchronized (ListeningArchive.class) {
+                profileEpoch = new Object();
                 epoch = null; // recording() flushes with the old owner before reading the new one.
             }
         }

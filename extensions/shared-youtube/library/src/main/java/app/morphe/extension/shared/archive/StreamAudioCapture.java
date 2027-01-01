@@ -166,6 +166,7 @@ public final class StreamAudioCapture {
         final int itag;
         final long contentLength;
         String tags;
+        StreamTelemetry telemetry;
         long nextRangeOffset;
         @Nullable
         byte[] staging;
@@ -180,14 +181,14 @@ public final class StreamAudioCapture {
             this.contentLength = -1;
         }
 
-        PlainStreamTap(String videoId, int itag, long startOffset, long contentLength) {
+        PlainStreamTap(String videoId, int itag, long startOffset, long contentLength, boolean capture) {
             this.umpTap = null;
             this.videoId = videoId;
             this.itag = itag;
             this.nextRangeOffset = startOffset;
             this.stagingStartOffset = startOffset;
             this.contentLength = contentLength;
-            this.staging = new byte[PLAIN_CHUNK_FLUSH_BYTES];
+            if (capture) this.staging = new byte[PLAIN_CHUNK_FLUSH_BYTES];
         }
     }
 
@@ -335,11 +336,11 @@ public final class StreamAudioCapture {
                     StreamAudioCapture::acceptAudioSegment,
                     StreamAudioCapture::enqueueCapturedSegment,
                     MAX_SINGLE_SEGMENT_BYTES,
-                    authoritativeHint
+                    authoritativeHint, StreamTelemetry.open(url, umpTransport(url), authoritativeHint)
             );
             sabrTaps.put(new WeakIdentityKey(callbacks, tapRefQueue), tap);
         } catch (Exception ex) {
-            Logger.printDebug(() -> "Archive onMediaRequest skipped: " + ex.getMessage());
+            Logger.printDebug(() -> "Archive onMediaRequest skipped: " + ex.getClass().getSimpleName());
         }
     }
 
@@ -362,7 +363,7 @@ public final class StreamAudioCapture {
             tap.feed(chunk);
         } catch (Exception ex) {
             removeTap(callbacks);
-            Logger.printDebug(() -> "Archive UMP tap detached: " + ex.getMessage());
+            Logger.printDebug(() -> "Archive UMP tap detached: " + ex.getClass().getSimpleName());
         }
     }
 
@@ -418,7 +419,7 @@ public final class StreamAudioCapture {
                         StreamAudioCapture::acceptAudioSegment,
                         StreamAudioCapture::enqueueCapturedSegment,
                         MAX_SINGLE_SEGMENT_BYTES,
-                        hint
+                        hint, StreamTelemetry.open(url, umpTransport(url), hint)
                 );
                 plainTapOnThread.set(new PlainStreamTap(tap));
                 return;
@@ -441,7 +442,7 @@ public final class StreamAudioCapture {
             }
             String tags = extractQueryParam(url, "xtags");
             if (tags != null) tags = android.net.Uri.decode(tags);
-            if (covered(videoId, tags, itag) || durationRejectedVideoIds.contains(videoId)) {
+            if (durationRejectedVideoIds.contains(videoId)) {
                 return;
             }
             long durationMs = parseDurationParamMs(extractQueryParam(url, "dur"));
@@ -461,11 +462,14 @@ public final class StreamAudioCapture {
             }
 
             long contentLength = parseLongOrDefault(extractQueryParam(url, "clen"), -1L);
-            PlainStreamTap plain = new PlainStreamTap(videoId, itag, rangeStart, contentLength);
+            boolean capture = !covered(videoId, tags, itag);
+            PlainStreamTap plain = new PlainStreamTap(videoId, itag, rangeStart, contentLength, capture);
+            plain.telemetry = StreamTelemetry.open(url, "range", videoId);
+            if (!capture && plain.telemetry == null) return;
             plain.tags = tags;
             plainTapOnThread.set(plain);
         } catch (Exception ex) {
-            Logger.printDebug(() -> "Archive plain stream open skipped: " + ex.getMessage());
+            Logger.printDebug(() -> "Archive plain stream open skipped: " + ex.getClass().getSimpleName());
         }
     }
 
@@ -492,11 +496,22 @@ public final class StreamAudioCapture {
             if (tap.umpTap != null) {
                 tap.umpTap.feed(buffer, startPos, endPos);
             } else {
+                if (tap.telemetry != null) {
+                    StreamMetrics sample = tap.telemetry.begin(count);
+                    if (sample != null) {
+                        try {
+                            sample.audioFormat(tap.videoId, tap.itag, tap.tags);
+                            sample.media();
+                        } finally {
+                            tap.telemetry.finishChunk();
+                        }
+                    }
+                }
                 appendPlainBytes(tap, buffer, startPos, count);
             }
         } catch (Exception ex) {
             plainTapOnThread.remove();
-            Logger.printDebug(() -> "Archive plain stream read detached: " + ex.getMessage());
+            Logger.printDebug(() -> "Archive plain stream read detached: " + ex.getClass().getSimpleName());
         }
     }
 
@@ -544,6 +559,7 @@ public final class StreamAudioCapture {
         if (tap.umpTap != null) {
             tap.umpTap.reset();
         } else {
+            if (tap.telemetry != null) tap.telemetry.end();
             flushPlainStaging(tap, false);
         }
     }
@@ -613,7 +629,7 @@ public final class StreamAudioCapture {
                         ListeningArchive.onAudioStaged(gen, segment.videoId(), segment.itag(), segment.container(), variant);
                     }
                 } catch (IOException | RuntimeException ex) {
-                    Logger.printDebug(() -> "Audio segment stage failed: " + ex.getMessage());
+                    Logger.printDebug(() -> "Audio segment stage failed: " + ex.getClass().getSimpleName());
                 } finally {
                     queuedBytes.addAndGet(-backingBytes);
                 }
@@ -660,7 +676,7 @@ public final class StreamAudioCapture {
                         ListeningArchive.onAudioStaged(gen, videoId, itag, container, variant);
                     }
                 } catch (IOException | RuntimeException ex) {
-                    Logger.printDebug(() -> "Audio range stage failed: " + ex.getMessage());
+                    Logger.printDebug(() -> "Audio range stage failed: " + ex.getClass().getSimpleName());
                 } finally {
                     queuedBytes.addAndGet(-backingBytes);
                 }
@@ -710,6 +726,11 @@ public final class StreamAudioCapture {
     }
 
     // region Pure-Java URL parsing helpers (fast on Android & testable on JVM)
+
+    private static String umpTransport(String url) {
+        if (matchesPath(url, findGoogleVideoHostEnd(url), PATH_INITPLAYBACK)) return "onesie";
+        return extractQueryParam(url, "sabr") != null ? "sabr" : "ump";
+    }
 
     static boolean isUmpMediaUrl(@Nullable String url) {
         if (url == null || url.isEmpty()) return false;
