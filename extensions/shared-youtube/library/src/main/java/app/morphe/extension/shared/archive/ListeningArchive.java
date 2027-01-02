@@ -520,6 +520,7 @@ public final class ListeningArchive {
      */
     public static synchronized void onAppBackground() {
         flushLocked(false, true);
+        UnhandledEndpoints.flushIfDue(true);
         ArchiveOffloadClient.scheduleAutoOffload();
     }
 

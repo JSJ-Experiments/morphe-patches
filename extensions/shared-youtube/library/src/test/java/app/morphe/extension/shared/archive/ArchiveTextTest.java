@@ -30,10 +30,12 @@ public class ArchiveTextTest {
     }
 
     @Test public void metadataIsAllowlisted() throws Exception {
+        String publicLink="https://example.com/artist?ref=yt";
         JSONObject d=new JSONObject().put("videoId",VIDEO).put("title","Title").put("visitorData","SECRET")
-                .put("viewCount","910").put("shortDescription","desc "+URL);
+                .put("viewCount","910").put("shortDescription","desc "+publicLink);
         var fields=ArchiveText.metadata(new JSONObject().put("videoDetails",d),VIDEO);
         assertFalse(fields.toString().contains("SECRET"));
+        assertEquals("desc "+publicLink,fields.getString("description"));
         assertEquals("910",fields.getString("viewCount"));
         assertFalse(fields.has("likes"));
     }

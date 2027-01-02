@@ -33,8 +33,7 @@ final class ArchiveText {
 
     static String clean(String value,int limit) {
         if (value == null || value.isEmpty()) return "";
-        String text = value.substring(0,Math.min(value.length(),limit));
-        return text.replaceAll("(?i)https?://[^\\s]+","[link]");
+        return value.substring(0,Math.min(value.length(),limit));
     }
 
     private static void field(JSONObject out,JSONObject source,String key,String name,int limit) throws Exception {

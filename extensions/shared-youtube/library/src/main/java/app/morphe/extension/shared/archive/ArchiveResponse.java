@@ -41,10 +41,13 @@ public final class ArchiveResponse extends UrlRequest.Callback {
     }
 
     public static UrlRequest.Callback wrap(String url,UrlRequest.Callback target) {
-        if (target==null || target instanceof ArchiveResponse || url==null || url.length()>16384
-                || !(url.contains("/youtubei/v1/") || url.contains("/api/timedtext")
+        if (target==null || target instanceof ArchiveResponse || target instanceof UnhandledSampleCallback
+                || url==null || url.length()>16384) return target;
+        if (!(url.contains("/youtubei/v1/") || url.contains("/api/timedtext")
                 || url.contains("/complete/search") || url.contains("ytimg.com/vi")
-                || url.contains("img.youtube.com/vi"))) return target;
+                || url.contains("img.youtube.com/vi"))) {
+            return observeUnhandled(url, target);
+        }
         try {
             if (!ListeningArchive.enabled() || ListeningArchive.profileEpoch()==null) return target;
             URI uri=URI.create(url);
@@ -59,7 +62,9 @@ public final class ArchiveResponse extends UrlRequest.Callback {
                     && ("suggestqueries.google.com".equals(host) || "www.youtube.com".equals(host)))
                 return new ArchiveResponse(target,"complete/search","",null);
             if (!("youtubei.googleapis.com".equals(host) || "www.youtube.com".equals(host)
-                    || "music.youtube.com".equals(host) || "youtube.com".equals(host))) return target;
+                    || "music.youtube.com".equals(host) || "youtube.com".equals(host))) {
+                return observeUnhandled(url, target);
+            }
             if ("/api/timedtext".equals(path)) {
                 String video=param(url,"v"), lang=param(url,"lang"), translated=param(url,"tlang");
                 if (!AudioSegmentStore.isSafeVideoId(video) || lang.isEmpty()) return target;
@@ -68,7 +73,7 @@ public final class ArchiveResponse extends UrlRequest.Callback {
                 return new ArchiveResponse(target,"caption",video,new ArchiveText.Track(id,
                         translated.isEmpty()?lang:translated,automatic,"",false));
             }
-            if (!path.startsWith("/youtubei/v1/")) return target;
+            if (!path.startsWith("/youtubei/v1/")) return observeUnhandled(url, target);
             String endpoint=path.substring("/youtubei/v1/".length());
             return switch(endpoint) {
                 case "player","next","get_watch","browse","browse/edit_playlist","get_queue","music/get_queue",
@@ -82,9 +87,81 @@ public final class ArchiveResponse extends UrlRequest.Callback {
                         ?new ArchiveResponse(target,endpoint,"",null):target;
                 case "search","music/get_search_suggestions" -> SharedYouTubeSettings.ARCHIVE_SEARCHES.get()
                         ?new ArchiveResponse(target,endpoint,"",null):target;
-                default -> target;
+                default -> observeUnhandled(url, target);
             };
         } catch (RuntimeException | LinkageError ignored) { return target; }
+    }
+
+    private static UrlRequest.Callback observeUnhandled(String url, UrlRequest.Callback target) {
+        UnhandledEndpoints.EndpointStat stat = UnhandledEndpoints.recordHitAndAcquireSampler(url);
+        return stat == null ? target : new UnhandledSampleCallback(target, stat);
+    }
+
+    private static final class UnhandledSampleCallback extends UrlRequest.Callback {
+        private final UrlRequest.Callback target;
+        private final UnhandledEndpoints.EndpointStat stat;
+        private final java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean();
+        private final ByteArrayOutputStream sample = new ByteArrayOutputStream(1024);
+        private java.lang.ref.WeakReference<ByteBuffer> lastBuffer;
+        private int resume;
+        private long totalBytes;
+
+        UnhandledSampleCallback(UrlRequest.Callback target, UnhandledEndpoints.EndpointStat stat) {
+            this.target = target;
+            this.stat = stat;
+        }
+
+        private void release() {
+            if (released.compareAndSet(false, true)) UnhandledEndpoints.releaseSampler();
+        }
+
+        @Override public void onRedirectReceived(UrlRequest r, UrlResponseInfo i, String location) throws Exception {
+            release();
+            target.onRedirectReceived(r, i, location);
+        }
+
+        @Override public void onResponseStarted(UrlRequest r, UrlResponseInfo i) throws Exception {
+            try { stat.lastStatus = i.getHttpStatusCode(); } catch (Throwable ignored) {}
+            target.onResponseStarted(r, i);
+        }
+
+        @Override public void onReadCompleted(UrlRequest r, UrlResponseInfo i, ByteBuffer data) throws Exception {
+            try {
+                int start = lastBuffer != null && lastBuffer.get() == data ? resume : 0;
+                int count = data.position() - start;
+                if (count > 0) {
+                    totalBytes += count;
+                    int avail = UnhandledEndpoints.MAX_SAMPLE_BYTES - sample.size();
+                    if (avail > 0) ArchiveText.appendBounded(sample, data, start, Math.min(count, avail));
+                }
+            } catch (Throwable ignored) {}
+            try {
+                target.onReadCompleted(r, i, data);
+            } finally {
+                lastBuffer = new java.lang.ref.WeakReference<>(data);
+                resume = data.position();
+            }
+        }
+
+        @Override public void onSucceeded(UrlRequest r, UrlResponseInfo i) {
+            try {
+                UnhandledEndpoints.finishSample(stat, totalBytes, sample.toByteArray());
+            } catch (Throwable ignored) {
+            } finally {
+                release();
+            }
+            target.onSucceeded(r, i);
+        }
+
+        @Override public void onFailed(UrlRequest r, UrlResponseInfo i, CronetException e) {
+            release();
+            target.onFailed(r, i, e);
+        }
+
+        @Override public void onCanceled(UrlRequest r, UrlResponseInfo i) {
+            release();
+            target.onCanceled(r, i);
+        }
     }
 
     private static String param(String url,String key) {

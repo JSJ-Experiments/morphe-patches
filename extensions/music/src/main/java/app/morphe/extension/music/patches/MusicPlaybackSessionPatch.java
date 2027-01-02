@@ -716,6 +716,7 @@ public final class MusicPlaybackSessionPatch {
                                 int curIdx = access.patch_jamCurrent();
                                 if (existingMain == null || curIdx < 0 || curIdx >= existingMain.length
                                         || !snapshot.videoId().equals(access.patch_jamVideoId(existingMain[curIdx]))) {
+                                    queueEnqueueInFlight = false;
                                     return;
                                 }
                                 // Skip if Lane 0 already has upcoming tracks matching the saved head (avoid duplicates).
@@ -723,17 +724,13 @@ public final class MusicPlaybackSessionPatch {
                                     String nextExisting = access.patch_jamVideoId(existingMain[curIdx + 1]);
                                     if (upcoming.get(0).equals(nextExisting)) {
                                         queueEnqueuedVideoId = snapshot.videoId();
+                                        queueEnqueueInFlight = false;
                                         return;
                                     }
                                 }
-                                for (String nextId : upcoming) {
-                                    try {
-                                        access.patch_jamEnqueue(QueueCommand.encode(nextId, false));
-                                    } catch (Throwable ignored) {}
-                                }
                                 queueEnqueuedVideoId = snapshot.videoId();
+                                Utils.runOnMainThread(() -> enqueueSequentially(snapshot, access, exec, upcoming, 0, 0L));
                             } catch (Throwable ignored) {
-                            } finally {
                                 queueEnqueueInFlight = false;
                             }
                         });
@@ -752,6 +749,56 @@ public final class MusicPlaybackSessionPatch {
             restoring = false;
             restorePauseUntilElapsed = 0L;
         }
+    }
+
+    /**
+     * Enqueue restored Mix tracks one at a time, waiting for each track to land in Lane 0 before sending
+     * the next request so network jitter cannot scramble the saved Mix order.
+     */
+    private static void enqueueSequentially(SessionSnapshot snapshot, YouTubeMusicBridge.QueueAccess access,
+                                            Executor exec, List<String> upcoming, int index, long waitDeadline) {
+        if (index >= upcoming.size() || !enabled()
+                || (!snapshot.videoId().equals(VideoInformation.getVideoId())
+                && !isRestoredSessionQueue(VideoInformation.getVideoId()))) {
+            queueEnqueueInFlight = false;
+            return;
+        }
+        String targetId = upcoming.get(index);
+        long now = SystemClock.elapsedRealtime();
+        exec.execute(() -> {
+            try {
+                Object[] items = access.patch_jamItems();
+                int curIdx = access.patch_jamCurrent();
+                boolean alreadyInLane = false;
+                if (items != null && curIdx >= 0) {
+                    for (int i = curIdx + 1; i < items.length; i++) {
+                        if (targetId.equals(access.patch_jamVideoId(items[i]))) {
+                            alreadyInLane = true;
+                            break;
+                        }
+                    }
+                }
+                if (waitDeadline == 0L) {
+                    if (alreadyInLane) {
+                        Utils.runOnMainThread(() -> enqueueSequentially(snapshot, access, exec, upcoming, index + 1, 0L));
+                        return;
+                    }
+                    access.patch_jamEnqueue(QueueCommand.encode(targetId, false));
+                    long nextDeadline = SystemClock.elapsedRealtime() + 2_500L;
+                    Utils.runOnMainThreadDelayed(
+                            () -> enqueueSequentially(snapshot, access, exec, upcoming, index, nextDeadline), 200L);
+                    return;
+                }
+                if (alreadyInLane || now >= waitDeadline) {
+                    Utils.runOnMainThread(() -> enqueueSequentially(snapshot, access, exec, upcoming, index + 1, 0L));
+                    return;
+                }
+                Utils.runOnMainThreadDelayed(
+                        () -> enqueueSequentially(snapshot, access, exec, upcoming, index, waitDeadline), 200L);
+            } catch (Throwable ignored) {
+                queueEnqueueInFlight = false;
+            }
+        });
     }
 
     private static void cancelStartup() {
