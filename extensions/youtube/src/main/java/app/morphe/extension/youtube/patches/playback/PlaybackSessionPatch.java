@@ -39,6 +39,7 @@ import java.util.function.BooleanSupplier;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.archive.ArchiveSessionSync;
+import app.morphe.extension.shared.archive.ListeningArchive;
 import app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.NavigationEndpoint;
 import app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Panel;
 import app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.WatchEndpoint;
@@ -896,7 +897,7 @@ public final class PlaybackSessionPatch {
         var snapshot = request.snapshot();
         var queue = snapshot.queueForRestore(preserveQueue);
         if (queue != null && !NativePlaylistQueuePatch.prepareSessionQueue(
-                queue, snapshot.positionMilliseconds(), preserveQueue)) {
+                queue, snapshot.positionMilliseconds(), preserveQueue, snapshot.sourceDevice())) {
             descriptor = descriptor.patch_newSessionQueue(queue.upcoming());
         }
         descriptor.patch_startSessionPaused();
@@ -909,7 +910,28 @@ public final class PlaybackSessionPatch {
         restoringCaptions = snapshot;
         restoring = null;
         RestoredMiniplayerLabel.refresh();
+        recordSessionRestoredEvent(snapshot, queue != null);
         return descriptor;
+    }
+
+    private static void recordSessionRestoredEvent(PlaybackSessionSnapshot snapshot, boolean restoredQueue) {
+        try {
+            if (!ListeningArchive.enabled()) return;
+            var guard = ListeningArchive.guard();
+            if (!guard.valid()) return;
+            var json = new org.json.JSONObject()
+                    .put("restored_session", true)
+                    .put("position_ms", snapshot.positionMilliseconds())
+                    .put("kind", snapshot.kind().name())
+                    .put("restored_queue", restoredQueue);
+            if (!snapshot.playlistId().isEmpty()) json.put("playlist_id", snapshot.playlistId());
+            if (snapshot.queue() != null) json.put("queue_size", snapshot.queue().videoIds().size());
+            if (snapshot.sourceDevice() != null && !snapshot.sourceDevice().isEmpty()) {
+                json.put("source_device", snapshot.sourceDevice());
+                json.put("cross_device", true);
+            }
+            ListeningArchive.recordEvent(guard, "session_restored", snapshot.videoId(), json.toString());
+        } catch (Throwable ignored) {}
     }
 
     public static void prepareShortsDescriptor(Object original, @Nullable Map<?, ?> ignoredContext) {

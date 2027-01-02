@@ -334,6 +334,7 @@ public final class NativePlaylistQueuePatch {
     private static QueueStart pendingQueueStart;
     private static int pendingQueueStartInlinePlaybackBlockId;
     private static boolean restoredSessionQueue;
+    @Nullable private static String restoredSessionSourceDevice;
 
     /** Active when the user selected Native queue OR a preserved Continue Watching Mix/playlist queue is running. */
     private static boolean isQueueEngineActive() {
@@ -1486,6 +1487,7 @@ public final class NativePlaylistQueuePatch {
             cancelPlaylistRequest();
             queue = null;
             restoredSessionQueue = false;
+            restoredSessionSourceDevice = null;
             pendingUndo = null;
             shortsSession.reset();
             shortsControllerRef.clear();
@@ -3069,6 +3071,11 @@ public final class NativePlaylistQueuePatch {
 
     public static boolean prepareSessionQueue(PlaybackSessionSnapshot.Queue saved, long positionMilliseconds,
                                               boolean allowCapturedPlaylistQueue) {
+        return prepareSessionQueue(saved, positionMilliseconds, allowCapturedPlaylistQueue, null);
+    }
+
+    public static boolean prepareSessionQueue(PlaybackSessionSnapshot.Queue saved, long positionMilliseconds,
+                                              boolean allowCapturedPlaylistQueue, @Nullable String sourceDevice) {
         if ((saved.nativeRepeatMode() == null && !allowCapturedPlaylistQueue) || !isPatchIncluded()
                 || (!allowCapturedPlaylistQueue && !AddToQueuePatch.isNativeQueueEnabled())
                 || ShortsPlayerState.isOpen()) {
@@ -3083,6 +3090,7 @@ public final class NativePlaylistQueuePatch {
         int repeatMode = saved.nativeRepeatMode() == null ? 0 : saved.nativeRepeatMode();
         var candidate = PlaylistQueue.fromSavedVideoIds(saved.videoIds(), saved.selectedIndex(), repeatMode);
         restoredSessionQueue = allowCapturedPlaylistQueue;
+        restoredSessionSourceDevice = sourceDevice;
         expectQueueStart(new QueueStart(candidate, VideoInformation.getVideoId(), positionMilliseconds));
         return true;
     }
@@ -3257,6 +3265,7 @@ public final class NativePlaylistQueuePatch {
         pendingQueueStartInlinePlaybackBlockId = 0;
         if (queue == null) {
             restoredSessionQueue = false;
+            restoredSessionSourceDevice = null;
         }
         if (blockId != 0) {
             LoadVideoPatch.releaseInlinePlaybackBlock(blockId);
@@ -3265,14 +3274,16 @@ public final class NativePlaylistQueuePatch {
 
     private static void expectQueueStart(QueueStart start) {
         boolean keepSessionFlag = restoredSessionQueue;
+        String keepSourceDevice = restoredSessionSourceDevice;
         cancelPlaylistAddition();
         cancelPlaylistRequest();
         clearPendingQueueStart();
         restoredSessionQueue = keepSessionFlag;
+        restoredSessionSourceDevice = keepSourceDevice;
         pendingReload = null;
         pendingUndo = null;
         pendingQueueStart = start;
-        int timeoutMs = start.restoresClosedPlayer()
+        int timeoutMs = keepSessionFlag
                 ? SESSION_RESTORE_TIMEOUT_MILLISECONDS : NAVIGATION_TIMEOUT_MILLISECONDS;
         Utils.runOnMainThreadDelayed(() -> {
             if (pendingQueueStart != start) {
@@ -3778,6 +3789,12 @@ public final class NativePlaylistQueuePatch {
                     .put("main_start", start)
                     .put("main_size", entries.size())
                     .put("total_count", snapshot.totalCount());
+            if (restoredSessionQueue) {
+                json.put("restored_session", true);
+                if (restoredSessionSourceDevice != null && !restoredSessionSourceDevice.isEmpty()) {
+                    json.put("source_device", restoredSessionSourceDevice);
+                }
+            }
             var src = snapshot.source();
             if (src != null && src.playlistId() != null && src.playlistId().matches("[A-Za-z0-9_-]{2,128}")) {
                 json.put("playlist_id", src.playlistId());
@@ -3806,6 +3823,7 @@ public final class NativePlaylistQueuePatch {
         Object navigator = controller == null ? null : controller.patch_getNavigator();
         queue = null;
         restoredSessionQueue = false;
+        restoredSessionSourceDevice = null;
         nativePlaybackRef.clear();
         shortsSession.reset();
         shortsControllerRef.clear();

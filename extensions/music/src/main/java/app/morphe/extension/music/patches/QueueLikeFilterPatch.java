@@ -256,6 +256,11 @@ public final class QueueLikeFilterPatch {
                             String name = lane == MAIN_LANE ? "main" : "autoplay";
                             json.put(name,ids).put(name+"_start",start).put(name+"_size",items.size());
                         }
+                        if (MusicPlaybackSessionPatch.isRestoredSessionQueue(currentId)) {
+                            json.put("restored_session", true);
+                            String src = MusicPlaybackSessionPatch.restoredSessionSourceDevice(currentId);
+                            if (src != null && !src.isEmpty()) json.put("source_device", src);
+                        }
                         return new String[]{currentId,json.toString()};
                     });
                     if (!guard.valid()

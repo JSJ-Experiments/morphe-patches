@@ -35,6 +35,7 @@ import app.morphe.extension.music.shared.VideoInformation;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.archive.ArchiveSessionSync;
+import app.morphe.extension.shared.archive.ListeningArchive;
 import app.morphe.extension.shared.innertube.utils.AuthUtils;
 import app.morphe.extension.shared.patches.BaseVideoInformation;
 import app.morphe.extension.shared.utils.ActivityLifecycleAdapter;
@@ -195,7 +196,23 @@ public final class MusicPlaybackSessionPatch {
     private static volatile long restorePauseUntilElapsed;
     private static volatile boolean queueEnqueueInFlight;
     @Nullable private static volatile String queueEnqueuedVideoId;
+    @Nullable private static volatile SessionSnapshot activeRestoredSession;
     private static boolean initialized;
+
+    /** True while the active track belongs to a queue restored by Continue Listening (so analytics won't treat it as a fresh YT Mix). */
+    public static boolean isRestoredSessionQueue(@Nullable String videoId) {
+        SessionSnapshot s = activeRestoredSession;
+        if (s == null || videoId == null || videoId.isEmpty()) return false;
+        if (videoId.equals(s.videoId())) return true;
+        return s.queue() != null && s.queue().videoIds().contains(videoId);
+    }
+
+    @Nullable
+    public static String restoredSessionSourceDevice(@Nullable String videoId) {
+        if (!isRestoredSessionQueue(videoId)) return null;
+        SessionSnapshot s = activeRestoredSession;
+        return s == null ? null : s.sourceDevice();
+    }
     private static boolean checkingStartup;
     private static boolean restoring;
     private static boolean remotePullStarted;
@@ -418,6 +435,9 @@ public final class MusicPlaybackSessionPatch {
             boolean videoChanged = saved == null || !videoId.equals(saved.videoId());
             if (videoChanged) {
                 restoredAwaitingPlay = false;
+                if (!isRestoredSessionQueue(videoId)) {
+                    activeRestoredSession = null;
+                }
             }
             // Don't bump updatedMs or overwrite the server while a restored session is still paused and untouched.
             if (restoredAwaitingPlay && videoId.equals(restoredVideoId)
@@ -573,6 +593,8 @@ public final class MusicPlaybackSessionPatch {
                     restoring = true;
                     restoredVideoId = snapshot.videoId();
                     restoredAwaitingPlay = true;
+                    activeRestoredSession = snapshot;
+                    recordSessionRestoredEvent(snapshot, true);
                     long deadline = SystemClock.elapsedRealtime() + 8_000L;
                     Utils.runOnMainThreadDelayed(() -> finishRestoreSeekAndQueue(snapshot, deadline, true, false, true), 500L);
                     return;
@@ -601,6 +623,7 @@ public final class MusicPlaybackSessionPatch {
         restoring = true;
         restoredVideoId = snapshot.videoId();
         restoredAwaitingPlay = true;
+        activeRestoredSession = snapshot;
         queueEnqueueInFlight = false;
         queueEnqueuedVideoId = null;
         restorePauseUntilElapsed = SystemClock.elapsedRealtime() + 8_000L;
@@ -630,8 +653,29 @@ public final class MusicPlaybackSessionPatch {
                 ? str("morphe_music_restore_session_from", snapshot.sourceDevice())
                 : str("morphe_music_restore_session_done");
         Utils.showToastShort(label);
+        boolean hasQueue = Settings.MUSIC_RESTORE_SESSION_PRESERVE_QUEUE.get()
+                && snapshot.queue() != null && !snapshot.queue().upcomingAfterSelected().isEmpty();
+        recordSessionRestoredEvent(snapshot, hasQueue);
         long deadline = SystemClock.elapsedRealtime() + 10_000L;
         Utils.runOnMainThreadDelayed(() -> finishRestoreSeekAndQueue(snapshot, deadline, false, false, false), 350L);
+    }
+
+    private static void recordSessionRestoredEvent(SessionSnapshot snapshot, boolean restoredQueue) {
+        try {
+            if (!ListeningArchive.enabled()) return;
+            var guard = ListeningArchive.guard();
+            if (!guard.valid()) return;
+            var json = new JSONObject()
+                    .put("restored_session", true)
+                    .put("position_ms", snapshot.positionMs())
+                    .put("restored_queue", restoredQueue);
+            if (snapshot.queue() != null) json.put("queue_size", snapshot.queue().videoIds().size());
+            if (snapshot.sourceDevice() != null && !snapshot.sourceDevice().isEmpty()) {
+                json.put("source_device", snapshot.sourceDevice());
+                json.put("cross_device", true);
+            }
+            ListeningArchive.recordEvent(guard, "session_restored", snapshot.videoId(), json.toString());
+        } catch (Throwable ignored) {}
     }
 
     private static void finishRestoreSeekAndQueue(SessionSnapshot snapshot, long deadline,
