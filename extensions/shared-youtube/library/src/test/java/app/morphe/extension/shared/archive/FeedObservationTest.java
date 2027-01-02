@@ -266,5 +266,13 @@ public class FeedObservationTest {
         assertEquals("Metamorphose",mixObs.getJSONArray("cards").getJSONObject(0).getString("title"));
         assertEquals("HATSUBOSHI GAKUEN",mixObs.getJSONArray("cards").getJSONObject(0).getString("author"));
         assertEquals("/vi/mixvid00001/hqdefault.jpg",mixObs.getJSONArray("cards").getJSONObject(0).getString("thumbnail"));
+
+        // Direct PlaylistPanelRenderer bytes (from PlaylistController.patch_getPanel())
+        var direct=FeedObservation.readPlaylistPanelBytes(panelProto.toByteArray(),"mixvid00001","RDmix12345678");
+        assertNotNull(direct);
+        assertEquals("Mix - Hatsuboshi Gakuen",direct.getString("title"));
+        assertTrue(direct.getBoolean("is_mix"));
+        assertEquals(2,direct.getJSONArray("items").length());
+        assertEquals("Metamorphose",direct.getJSONArray("cards").getJSONObject(0).getString("title"));
     }
 }

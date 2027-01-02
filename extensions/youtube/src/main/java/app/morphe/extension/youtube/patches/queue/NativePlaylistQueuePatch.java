@@ -1265,6 +1265,7 @@ public final class NativePlaylistQueuePatch {
             Logger.printDebug(() -> "Watch next response was changed in place and cannot be serialized", ex);
             return;
         }
+        app.morphe.extension.shared.archive.ArchiveResponse.nativeWatchNext(bytes);
 
         try {
             var results = SingleColumnWatchNextResults.parseFrom(bytes);
@@ -1384,6 +1385,10 @@ public final class NativePlaylistQueuePatch {
         // treat our own accepted model as a new native baseline or publish it again.
         if (publishing) {
             return;
+        }
+        if (queue == null && hasPlaylist(controller)) {
+            app.morphe.extension.shared.archive.ArchiveResponse.nativePlaylistPanel(
+                    controller.patch_getVideoId(), controller.patch_getPlaylistId(), controller.patch_getPanel());
         }
         if (!AddToQueuePatch.isNativeQueueEnabled()) {
             releaseNativeQueue();

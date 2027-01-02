@@ -472,6 +472,39 @@ final class FeedObservation {
         return ArchiveText.clean(b.toString(),maxLen);
     }
 
+    static JSONObject readPlaylistPanelBytes(byte[] raw,String fallbackVideoId,String fallbackPlaylistId) {
+        if (raw==null || raw.length==0) return null;
+        var thumbs=new LinkedHashMap<String,String>();
+        var cardTitles=new LinkedHashMap<String,String>();
+        var cardAuthors=new LinkedHashMap<String,String>();
+        JSONObject[] panelHolder={null};
+        readPlaylistPanel(raw,0,raw.length,thumbs,cardTitles,cardAuthors,panelHolder);
+        JSONObject panel=panelHolder[0];
+        if (panel==null) return null;
+        try {
+            if (!panel.has("playlist_id") && fallbackPlaylistId!=null && fallbackPlaylistId.matches("[A-Za-z0-9_-]{2,128}")) {
+                panel.put("playlist_id",fallbackPlaylistId);
+                if (fallbackPlaylistId.startsWith("RD")) panel.put("is_mix",true);
+            }
+            if (!panel.has("selected_video") && AudioSegmentStore.isSafeVideoId(fallbackVideoId))
+                panel.put("selected_video",fallbackVideoId);
+            JSONArray cards=new JSONArray();
+            int rank=0;
+            for (var e:thumbs.entrySet()) {
+                rank++;
+                JSONObject c=new JSONObject().put("id",e.getKey()).put("rank",rank);
+                if (!e.getValue().isEmpty()) c.put("thumbnail",e.getValue());
+                String title=cardTitles.get(e.getKey());
+                if (title!=null && !title.isEmpty()) c.put("title",title);
+                String author=cardAuthors.get(e.getKey());
+                if (author!=null && !author.isEmpty()) c.put("author",author);
+                cards.put(c);
+            }
+            if (cards.length()>0) panel.put("cards",cards);
+            return panel;
+        } catch (Exception ignored) { return null; }
+    }
+
     private static void readPlaylistPanel(byte[] raw,int off,int len,
                                           LinkedHashMap<String,String> thumbs,
                                           LinkedHashMap<String,String> cardTitles,

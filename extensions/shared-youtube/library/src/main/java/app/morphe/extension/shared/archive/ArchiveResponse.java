@@ -65,7 +65,7 @@ public final class ArchiveResponse extends UrlRequest.Callback {
             if (!path.startsWith("/youtubei/v1/")) return target;
             String endpoint=path.substring("/youtubei/v1/".length());
             return switch(endpoint) {
-                case "player","next","browse","browse/edit_playlist","get_queue","reel/reel_watch_sequence",
+                case "player","next","get_watch","browse","browse/edit_playlist","get_queue","reel/reel_watch_sequence",
                      "notification/get_notification_menu","feedback" ->
                         new ArchiveResponse(target,endpoint,"",null);
                 case "search","music/get_search_suggestions" -> SharedYouTubeSettings.ARCHIVE_SEARCHES.get()
@@ -111,8 +111,8 @@ public final class ArchiveResponse extends UrlRequest.Callback {
                     if (bytes==null) {
                         byte first=data.get(start);
                         boolean allowProto="player".equals(kind) || "browse/edit_playlist".equals(kind)
-                                || "browse".equals(kind) || "next".equals(kind) || "search".equals(kind)
-                                || "get_queue".equals(kind) || "reel/reel_watch_sequence".equals(kind);
+                                || "browse".equals(kind) || "next".equals(kind) || "get_watch".equals(kind)
+                                || "search".equals(kind) || "get_queue".equals(kind) || "reel/reel_watch_sequence".equals(kind);
                         if (first!='{' && first!='[' && first!='<' && !allowProto) skipped=true;
                         else if (active.incrementAndGet()>4) {
                             active.decrementAndGet();
@@ -200,6 +200,121 @@ public final class ArchiveResponse extends UrlRequest.Callback {
         } catch (RuntimeException | LinkageError ignored) {}
     }
 
+    /** Reuse already-serialized WatchNext protobuf bytes (covers /get_watch and /next). */
+    public static void nativeWatchNext(byte[] raw) {
+        try {
+            if (raw==null || raw.length==0 || raw.length>MAX || !ListeningArchive.enabled()) return;
+            var guard=ListeningArchive.guard();
+            if (!guard.valid()) return;
+            boolean allowSearch=SharedYouTubeSettings.ARCHIVE_SEARCHES.get();
+            boolean allowComments=SharedYouTubeSettings.ARCHIVE_COMMENTS.get();
+            worker.execute(()->{
+                try {
+                    if (!guard.valid()) return;
+                    var scope=new TextArchive.Scope(ListeningArchive.historyAccount(),guard.owner(),guard.profile(),guard.generation());
+                    if (!scope.valid() || scope.account().isEmpty()) return;
+                    JSONObject summary=FeedObservation.readProtobuf(raw,"watch_next",allowSearch,allowComments);
+                    if (summary==null || !scope.valid()) return;
+                    recordFeedSummary(scope,summary,"watch_next");
+                } catch (Exception | LinkageError ignored) { ListeningArchive.dropped.incrementAndGet(); }
+            });
+        } catch (RuntimeException | LinkageError ignored) {}
+    }
+
+    private static volatile java.lang.ref.WeakReference<Object> lastPanelRef;
+    private static volatile String lastPanelQueuePayload="";
+    private static volatile ListeningArchive.Guard lastPanelQueueGuard;
+
+    /** Read-only capture of YouTube's native Mix / Playlist panel off the main thread. */
+    public static void nativePlaylistPanel(String currentVideoId,String playlistId,Object panelObj) {
+        try {
+            if (!(panelObj instanceof com.google.protobuf.MessageLite message) || !ListeningArchive.enabled()) return;
+            var prev=lastPanelRef;
+            if (prev!=null && prev.get()==panelObj) return;
+            var guard=ListeningArchive.guard();
+            if (!guard.valid()) return;
+            lastPanelRef=new java.lang.ref.WeakReference<>(panelObj);
+            var ref=new java.lang.ref.WeakReference<>(message);
+            worker.execute(()->{
+                try {
+                    var source=ref.get();
+                    if (source==null || !guard.valid() || source.getSerializedSize()>MAX) return;
+                    var scope=new TextArchive.Scope(ListeningArchive.historyAccount(),guard.owner(),guard.profile(),guard.generation());
+                    if (!scope.valid() || scope.account().isEmpty()) return;
+                    JSONObject panel=FeedObservation.readPlaylistPanelBytes(source.toByteArray(),currentVideoId,playlistId);
+                    if (panel==null || !scope.valid()) return;
+                    var items=panel.optJSONArray("items");
+                    if (items==null || items.length()==0) return;
+                    String sel=panel.optString("selected_video","");
+                    String cur=sel.isEmpty()?items.optString(0,""):sel;
+                    JSONObject q=new JSONObject()
+                            .put("source",panel.optBoolean("is_mix")?"yt_mix":"yt_playlist")
+                            .put("current_index",panel.optInt("current_index",0))
+                            .put("main",items)
+                            .put("main_start",0)
+                            .put("main_size",panel.optInt("main_size",items.length()));
+                    if (panel.has("playlist_id")) q.put("playlist_id",panel.getString("playlist_id"));
+                    if (panel.has("title")) q.put("title",panel.getString("title"));
+                    if (panel.has("total_count")) q.put("total_count",panel.getInt("total_count"));
+                    if (panel.optBoolean("is_mix")) q.put("is_mix",true);
+                    String qPayload=q.toString();
+                    if (guard.equals(lastPanelQueueGuard) && qPayload.equals(lastPanelQueuePayload)) return;
+                    lastPanelQueueGuard=guard;
+                    lastPanelQueuePayload=qPayload;
+                    JSONObject feed=new JSONObject()
+                            .put("source","playlist_panel")
+                            .put("evidence","fetched")
+                            .put("format","protobuf")
+                            .put("items",items);
+                    if (panel.has("cards")) feed.put("cards",panel.getJSONArray("cards"));
+                    JSONObject metaPanel=new JSONObject().put("is_mix",panel.optBoolean("is_mix"));
+                    if (panel.has("title")) metaPanel.put("title",panel.getString("title"));
+                    if (panel.has("playlist_id")) metaPanel.put("playlist_id",panel.getString("playlist_id"));
+                    feed.put("panel",metaPanel);
+                    String feedBody=feed.toString();
+                    ListeningArchive.execute(false,db->{
+                        if (!scope.valid() || !scope.account().equals(ListeningArchive.historyAccount())) return;
+                        long now=System.currentTimeMillis();
+                        db.recordEvent(now,"queue_snapshot",cur,qPayload,scope.account());
+                        if (feedBody.length()<=60000) db.recordEvent(now,"recommendations_fetched","",feedBody,scope.account());
+                    });
+                } catch (Exception | LinkageError ignored) { ListeningArchive.dropped.incrementAndGet(); }
+            });
+        } catch (RuntimeException | LinkageError ignored) {}
+    }
+
+    private static void recordFeedSummary(TextArchive.Scope scope,JSONObject summary,String kind) {
+        String body=summary.toString();
+        if (body.length()>60000) return;
+        boolean sensitiveSearch=FeedObservation.privateSearch(kind) || summary.has("predictions");
+        boolean sensitiveComments=summary.has("comments");
+        ListeningArchive.execute(false,db->{
+            if (!scope.valid() || !scope.account().equals(ListeningArchive.historyAccount())) return;
+            if (sensitiveSearch && !SharedYouTubeSettings.ARCHIVE_SEARCHES.get()) return;
+            if (sensitiveComments && !SharedYouTubeSettings.ARCHIVE_COMMENTS.get()) return;
+            long now=System.currentTimeMillis();
+            db.recordEvent(now,"recommendations_fetched","",body,scope.account());
+            var panel=summary.optJSONObject("panel");
+            if (panel!=null && panel.optJSONArray("items")!=null && panel.optJSONArray("items").length()>0) {
+                try {
+                    String cur=panel.optString("selected_video","");
+                    if (cur.isEmpty()) cur=panel.getJSONArray("items").optString(0,"");
+                    JSONObject q=new JSONObject()
+                            .put("source",panel.optBoolean("is_mix")?"yt_mix":"yt_playlist")
+                            .put("current_index",panel.optInt("current_index",0))
+                            .put("main",panel.getJSONArray("items"))
+                            .put("main_start",0)
+                            .put("main_size",panel.optInt("main_size",panel.getJSONArray("items").length()));
+                    if (panel.has("playlist_id")) q.put("playlist_id",panel.getString("playlist_id"));
+                    if (panel.has("title")) q.put("title",panel.getString("title"));
+                    if (panel.has("total_count")) q.put("total_count",panel.getInt("total_count"));
+                    if (panel.optBoolean("is_mix")) q.put("is_mix",true);
+                    db.recordEvent(now,"queue_snapshot",cur,q.toString(),scope.account());
+                } catch (Exception ignored) {}
+            }
+        });
+    }
+
     private record Capture(ListeningArchive.Guard guard,String kind,String video,ArchiveText.Track track,
                            boolean search,boolean comments) {
         void parse(ByteArrayOutputStream bytes) throws Exception {
@@ -243,35 +358,7 @@ public final class ArchiveResponse extends UrlRequest.Callback {
                     summary=FeedObservation.readProtobuf(raw,kind,allowSearch,allowComments);
                 }
                 if (!scope.valid() || summary==null) return;
-                String body=summary.toString();
-                if (body.length()>60000) return;
-                boolean sensitiveSearch=FeedObservation.privateSearch(kind) || summary.has("predictions");
-                boolean sensitiveComments=summary.has("comments");
-                ListeningArchive.execute(false,db->{
-                    if (!scope.valid() || !scope.account().equals(ListeningArchive.historyAccount())) return;
-                    if (sensitiveSearch && !SharedYouTubeSettings.ARCHIVE_SEARCHES.get()) return;
-                    if (sensitiveComments && !SharedYouTubeSettings.ARCHIVE_COMMENTS.get()) return;
-                    long now=System.currentTimeMillis();
-                    db.recordEvent(now,"recommendations_fetched","",body,scope.account());
-                    var panel=summary.optJSONObject("panel");
-                    if (panel!=null && panel.optJSONArray("items")!=null && panel.optJSONArray("items").length()>0) {
-                        try {
-                            String cur=panel.optString("selected_video","");
-                            if (cur.isEmpty()) cur=panel.getJSONArray("items").optString(0,"");
-                            JSONObject q=new JSONObject()
-                                    .put("source",panel.optBoolean("is_mix")?"yt_mix":"yt_playlist")
-                                    .put("current_index",panel.optInt("current_index",0))
-                                    .put("main",panel.getJSONArray("items"))
-                                    .put("main_start",0)
-                                    .put("main_size",panel.optInt("main_size",panel.getJSONArray("items").length()));
-                            if (panel.has("playlist_id")) q.put("playlist_id",panel.getString("playlist_id"));
-                            if (panel.has("title")) q.put("title",panel.getString("title"));
-                            if (panel.has("total_count")) q.put("total_count",panel.getInt("total_count"));
-                            if (panel.optBoolean("is_mix")) q.put("is_mix",true);
-                            db.recordEvent(now,"queue_snapshot",cur,q.toString(),scope.account());
-                        } catch (Exception ignored) {}
-                    }
-                });
+                recordFeedSummary(scope,summary,kind);
             }
         }
     }
