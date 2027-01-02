@@ -1012,6 +1012,24 @@ Discovery sends the video ID, not YouTube cookies or account credentials. Captio
     <string name="morphe_caption_appearance_match_primary">Match primary captions</string>
     <string name="morphe_caption_appearance_override_publisher_styles">Override publisher styles</string>
     <string name="morphe_caption_appearance_override_publisher_styles_summary">Use your size and style choices for single and bilingual captions. Keep the creator’s placement and any styles left at Default</string>
+    <string name="morphe_caption_appearance_scale_with_video">Scale with video</string>
+    <string name="morphe_caption_appearance_scale_with_video_summary">Shrink captions proportionally in miniplayer and PiP so text does not cover the video</string>
+    <string name="morphe_caption_appearance_bg_presets">Quick modes</string>
+    <string name="morphe_caption_appearance_bg_preset_default">Default</string>
+    <string name="morphe_caption_appearance_bg_preset_subtle">Subtle</string>
+    <string name="morphe_caption_appearance_bg_preset_transparent">Transparent</string>
+    <string name="morphe_caption_appearance_bg_preset_high_contrast">Contrast</string>
+    <string name="morphe_caption_appearance_max_bg_opacity">Max background opacity</string>
+    <string name="morphe_caption_appearance_protect_contrast">Protect text contrast</string>
+    <string name="morphe_caption_appearance_apply_bg_to_publisher">Apply background to styled captions</string>
+    <string name="morphe_caption_scale_with_video_title">Scale subtitles with video</string>
+    <string name="morphe_caption_scale_with_video_summary">Proportionally scale subtitles in miniplayer and PiP instead of enforcing a large minimum size</string>
+    <string name="morphe_caption_protect_contrast_title">Protect subtitle contrast</string>
+    <string name="morphe_caption_protect_contrast_summary">Automatically darken washed-out light subtitle boxes when text is light so captions remain readable</string>
+    <string name="morphe_caption_apply_bg_to_publisher_title">Apply background &amp; opacity to styled captions</string>
+    <string name="morphe_caption_apply_bg_to_publisher_summary">Apply your background transparency and max opacity limit to styled captions while keeping creator fonts and ruby</string>
+    <string name="morphe_caption_max_bg_opacity_title">Max subtitle background opacity</string>
+    <string name="morphe_caption_max_bg_opacity_summary">Caps line and window background opacity across regular and styled captions (0% = fully transparent)</string>
     <string name="morphe_caption_appearance_automatic_width">Automatic width</string>
     <string name="morphe_caption_appearance_automatic_position">Automatic position</string>
     <string name="morphe_caption_appearance_gap">Space between languages (dp)</string>
@@ -2023,6 +2041,8 @@ To show the \'Audio Track\' menu, change \'Spoof video streams\' to any client e
     <string name="morphe_miniplayer_restore_session_sync_summary">Shares your latest video, timestamp, and queue through your archive server so another device can resume where you left off</string>
     <string name="morphe_miniplayer_restore_session_live_title">Live playback position updates</string>
     <string name="morphe_miniplayer_restore_session_live_summary">Sends lightweight playback position updates every 15 seconds while playing (in addition to pause and exit) for fresher cross-device resume</string>
+    <string name="morphe_miniplayer_restore_session_preserve_queue_title">Preserve exact Mix &amp; playlist order</string>
+    <string name="morphe_miniplayer_restore_session_preserve_queue_summary">Restores the exact saved track order of a Mix or playlist on relaunch instead of letting YouTube regenerate a new Mix</string>
     <string name="morphe_miniplayer_snap_to_sides_title">Snap to nearest side</string>
     <string name="morphe_miniplayer_snap_to_sides_summary">Keeps the miniplayer at the height it was dropped and snaps only to the left or right edge, instead of the nearest corner</string>
     <string name="morphe_miniplayer_swipe_up_expand_title">Expand with swipe up</string>

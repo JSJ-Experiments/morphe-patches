@@ -131,4 +131,26 @@ public class CaptionAppearanceStyleTest {
         assertEquals(8, CaptionProfiles.gapPixels(-1, 2f, 8));
         assertEquals(64, CaptionProfiles.gapPixels(99, 2f, 8));
     }
+
+    @Test public void maxOpacityCapAndContrastProtectionPreserveLegibility() {
+        assertEquals(0x80000000, CaptionAppearanceStyle.capOpacity(0xFF000000, 50));
+        assertEquals(0x40000000, CaptionAppearanceStyle.capOpacity(0x40000000, 50));
+        assertEquals(0x00112233, CaptionAppearanceStyle.capOpacity(0xCC112233, 0));
+        assertEquals(0xCC112233, CaptionAppearanceStyle.capOpacity(0xCC112233, 100));
+
+        assertEquals(0xFF101010, CaptionAppearanceStyle.ensureReadableBackground(0xFFEEEEEE, 0xFFFFFFFF));
+        assertEquals(0xCC000000, CaptionAppearanceStyle.ensureReadableBackground(0xCC000000, 0xFFFFFFFF));
+        assertEquals(0x20FFFFFF, CaptionAppearanceStyle.ensureReadableBackground(0x20FFFFFF, 0xFFFFFFFF));
+        assertEquals(0xFFFFFFFF, CaptionAppearanceStyle.ensureReadableBackground(0xFFFFFFFF, 0xFF000000));
+
+        var full = CaptionAppearanceStyle.DEFAULT.with(FONT, 2).with(TEXT_COLOR, 3).with(SHADOW, 1)
+                .with(LINE_COLOR, 1).with(LINE_OPACITY, 4).with(WINDOW_OPACITY, 0);
+        var bgOnly = full.backgroundOnly();
+        assertEquals(-1, bgOnly.get(FONT));
+        assertEquals(-1, bgOnly.get(TEXT_COLOR));
+        assertEquals(-1, bgOnly.get(SHADOW));
+        assertEquals(1, bgOnly.get(LINE_COLOR));
+        assertEquals(4, bgOnly.get(LINE_OPACITY));
+        assertEquals(0, bgOnly.get(WINDOW_OPACITY));
+    }
 }

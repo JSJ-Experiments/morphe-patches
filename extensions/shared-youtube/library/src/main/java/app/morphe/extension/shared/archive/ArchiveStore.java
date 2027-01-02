@@ -618,6 +618,23 @@ final class ArchiveStore {
         db.execSQL("UPDATE media SET retry=? WHERE id=?", new Object[]{System.currentTimeMillis() + 3600000, id});
     }
 
+    boolean hasArtwork(String id) {
+        try (Cursor c = db.rawQuery("SELECT 1 FROM art WHERE id=? LIMIT 1", new String[]{id})) {
+            return c.moveToFirst();
+        }
+    }
+
+    boolean hasMedia(String id) {
+        try (Cursor c = db.rawQuery("SELECT 1 FROM media WHERE id=? LIMIT 1", new String[]{id})) {
+            return c.moveToFirst();
+        }
+    }
+
+    void artworkIfMissing(String id, byte[] image) {
+        if (image == null || image.length < 4 || hasArtwork(id) || !hasMedia(id)) return;
+        artwork(id, image);
+    }
+
     void artwork(String id, byte[] image) {
         ContentValues values = new ContentValues();
         values.put("id", id);

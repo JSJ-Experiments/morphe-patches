@@ -13,6 +13,7 @@ import app.morphe.extension.shared.archive.ListeningArchive;
 public final class ArchiveHook {
     public static void onTick(long position) {
         try {
+            MusicPlaybackSessionPatch.onTick(position);
             if (!ListeningArchive.recording()) return;
             ListeningArchive.surface("music");
             ListeningArchive.tick(VideoInformation.getVideoId(), position, VideoInformation.getVideoLength(),
@@ -32,6 +33,7 @@ public final class ArchiveHook {
 
     public static void onPlaybackState(@Nullable PlaybackState state) {
         try {
+            MusicPlaybackSessionPatch.onPlaybackState(state);
             ListeningArchive.onPlaybackState(state);
         } catch (RuntimeException ex) {
             Logger.printException(() -> "Archive playback state hook failed", ex);

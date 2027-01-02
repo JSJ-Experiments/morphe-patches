@@ -127,6 +127,38 @@ public class PlaybackSessionStartupTest {
     }
 
     @Test
+    public void preserveQueueModeRestoresExactMixOrderWithoutRegeneratingPlaylist() throws Exception {
+        String current = "abcdefghijk";
+        String next = "lmnopqrstuv";
+        String last = "wxyz1234567";
+        String playlistId = "RD" + current;
+        var panel = Panel.newBuilder().setPlaylistId(playlistId).setSelectedIndex(1)
+                .addItems(playlistRow(playlistId, next, 0))
+                .addItems(playlistRow(playlistId, current, 1))
+                .addItems(playlistRow(playlistId, last, 2))
+                .build();
+        var queue = PlaybackSessionSnapshot.Queue.fromPanel(panel, current);
+        var saved = new PlaybackSessionSnapshot("account", current, 24_000,
+                PlaybackSessionSnapshot.Kind.VIDEO, playlistId, false, queue);
+        var request = new PlaybackSessionPatch.RestoreRequest(PlaybackSessionSnapshot.fromJson(saved.toJson()));
+        var command = new AtomicReference<byte[]>();
+        PlaybackSessionPatch.dispatchSavedWatch((bytes, context) -> command.set(bytes), request, true);
+        var watch = NavigationEndpoint.parseFrom(command.get()).getWatchEndpoint();
+        assertEquals(current, watch.getVideoId());
+        assertFalse(watch.hasPlaylistId());
+
+        var descriptor = new TestDescriptor(current);
+        try {
+            assertSame(descriptor, PlaybackSessionPatch.applyRestoredWatch(descriptor, request, true));
+            assertEquals(List.of(current, last), descriptor.queue);
+            assertEquals(24_000, descriptor.position);
+            assertTrue(descriptor.paused);
+        } finally {
+            PlaybackSessionPatch.onRegularWatchCommand(new TestDescriptor(next));
+        }
+    }
+
+    @Test
     public void restoresUserQueueOrderEvenWithAnOldMixId() throws Exception {
         String current = "abcdefghijk";
         String next = "lmnopqrstuv";

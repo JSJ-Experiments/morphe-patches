@@ -137,8 +137,6 @@ val miniplayerPatch = patch(
             installPlaybackSessionHooks()
             copyResources("miniplayer", ResourceGroup("drawable", "morphe_miniplayer_restore_badge.xml"))
             preferences += SwitchPreference("morphe_miniplayer_restore_session", summary = true)
-            preferences += SwitchPreference("morphe_miniplayer_restore_session_sync", summary = true)
-            preferences += SwitchPreference("morphe_miniplayer_restore_session_live", summary = true)
         }
         preferences += SwitchPreference("morphe_miniplayer_disable_resuming", summary = true)
         preferences += SwitchPreference("morphe_miniplayer_hide_title")

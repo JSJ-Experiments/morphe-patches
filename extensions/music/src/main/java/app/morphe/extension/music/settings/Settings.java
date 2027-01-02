@@ -86,6 +86,12 @@ public class Settings extends SharedYouTubeSettings {
     public static final BooleanSetting PAUSE_WHEN_MUTED = new BooleanSetting("morphe_music_pause_when_muted", FALSE, true);
     public static final BooleanSetting CASTING = new BooleanSetting("morphe_music_casting", FALSE, true);
 
+    // Continue watching & queue restore (JadenJSJ)
+    public static final BooleanSetting MUSIC_RESTORE_SESSION = new BooleanSetting("morphe_music_restore_session", TRUE, true);
+    public static final BooleanSetting MUSIC_RESTORE_SESSION_SYNC = new BooleanSetting("morphe_music_restore_session_sync", TRUE, false, parent(MUSIC_RESTORE_SESSION));
+    public static final BooleanSetting MUSIC_RESTORE_SESSION_LIVE = new BooleanSetting("morphe_music_restore_session_live", TRUE, false, parent(MUSIC_RESTORE_SESSION_SYNC));
+    public static final BooleanSetting MUSIC_RESTORE_SESSION_PRESERVE_QUEUE = new BooleanSetting("morphe_music_restore_session_preserve_queue", TRUE, false, parent(MUSIC_RESTORE_SESSION));
+
     // General (Layout)
     public static final EnumSetting<StartPage> CHANGE_START_PAGE = new EnumSetting<>("morphe_change_start_page", StartPage.DEFAULT, true);
     public static final BooleanSetting FORCE_PORTRAIT_ORIENTATION = new BooleanSetting("morphe_music_force_portrait_orientation", FALSE, true);

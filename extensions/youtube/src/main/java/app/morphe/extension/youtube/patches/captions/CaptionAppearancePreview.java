@@ -54,6 +54,9 @@ public final class CaptionAppearancePreview extends FrameLayout {
     private CaptionAppearanceStyle secondaryAppearance = CaptionAppearanceStyle.DEFAULT;
     private boolean primaryBelow;
     private int gap = -1;
+    private int maxBgOpacity = 100;
+    private boolean scaleWithVideo = true;
+    private boolean protectContrast = true;
     private boolean dirty = true;
     private boolean showWidthOutline;
     private int lastWidth = -1;
@@ -118,9 +121,19 @@ public final class CaptionAppearancePreview extends FrameLayout {
 
     public void update(int size, int width, int position, boolean automaticWidth, boolean dual, CaptionAppearanceStyle appearance,
                        CaptionAppearanceStyle secondaryAppearance, boolean primaryBelow, int gap) {
+        update(size, width, position, automaticWidth, dual, appearance, secondaryAppearance, primaryBelow, gap,
+                Settings.CAPTION_MAX_BG_OPACITY.get(), Settings.CAPTION_SCALE_WITH_VIDEO.get(),
+                Settings.CAPTION_PROTECT_CONTRAST.get());
+    }
+
+    public void update(int size, int width, int position, boolean automaticWidth, boolean dual, CaptionAppearanceStyle appearance,
+                       CaptionAppearanceStyle secondaryAppearance, boolean primaryBelow, int gap,
+                       int maxBgOpacity, boolean scaleWithVideo, boolean protectContrast) {
         if (this.size == size && this.width == width && this.position == position && this.dual == dual
                 && this.appearance.equals(appearance) && this.secondaryAppearance.equals(secondaryAppearance)
-                && this.primaryBelow == primaryBelow && this.gap == gap && this.automaticWidth == automaticWidth) return;
+                && this.primaryBelow == primaryBelow && this.gap == gap && this.automaticWidth == automaticWidth
+                && this.maxBgOpacity == maxBgOpacity && this.scaleWithVideo == scaleWithVideo
+                && this.protectContrast == protectContrast) return;
         this.appearance = appearance;
         this.secondaryAppearance = secondaryAppearance;
         this.size = size;
@@ -130,6 +143,9 @@ public final class CaptionAppearancePreview extends FrameLayout {
         this.dual = dual;
         this.primaryBelow = primaryBelow;
         this.gap = gap;
+        this.maxBgOpacity = maxBgOpacity;
+        this.scaleWithVideo = scaleWithVideo;
+        this.protectContrast = protectContrast;
         refresh();
     }
 
@@ -148,7 +164,7 @@ public final class CaptionAppearancePreview extends FrameLayout {
                 windowWidth - windowPadding * 2, CaptionTextRow.PADDING * 2));
         var metrics = getResources().getDisplayMetrics();
         final float textSize = captioning == null
-                ? CaptionBaseStyle.fontPixels(metrics, totalWidth, frameHeight, size)
+                ? CaptionBaseStyle.fontPixels(metrics, totalWidth, frameHeight, size, scaleWithVideo)
                 : CaptionBaseStyle.androidFontPixels(metrics, captioning.getFontScale());
         if (dirty || panelWidth != lastWidth || textSize != paint.getTextSize()
                 || frameHeight != getMeasuredHeight()) {
@@ -160,10 +176,16 @@ public final class CaptionAppearancePreview extends FrameLayout {
             paint.setTypeface(style == null ? CaptionBaseStyle.typeface() : style.getTypeface());
             captions.useBalancedPrimary(automaticWidth || dual || Settings.STABLE_CAPTION_BLOCKS.get());
             // Preview has no native caption window behind the rows.
-            captions.setBackgroundColor(style == null
-                    ? appearance.windowColor(CaptionBaseStyle.windowColor()) : style.windowColor);
+            int winColor = style == null
+                    ? appearance.windowColor(CaptionBaseStyle.windowColor()) : style.windowColor;
+            winColor = CaptionAppearanceStyle.capOpacity(winColor, maxBgOpacity);
+            if (protectContrast) winColor = CaptionAppearanceStyle.ensureReadableBackground(winColor, Color.WHITE);
+            captions.setBackgroundColor(winColor);
+            int lineBg = style == null ? CaptionBaseStyle.backgroundColor() : style.backgroundColor;
+            lineBg = CaptionAppearanceStyle.capOpacity(lineBg, maxBgOpacity);
+            if (protectContrast) lineBg = CaptionAppearanceStyle.ensureReadableBackground(lineBg, Color.WHITE);
             captions.bind(primaryText, dual ? companionText : "", paint, appearance, secondaryAppearance, style,
-                    style == null ? CaptionBaseStyle.backgroundColor() : style.backgroundColor, true, true);
+                    lineBg, true, true);
             captions.arrange(dual && primaryBelow, gap, textSize);
             captions.forceLayout();
         }

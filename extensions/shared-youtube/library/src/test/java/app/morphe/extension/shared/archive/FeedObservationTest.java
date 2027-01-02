@@ -354,4 +354,87 @@ public class FeedObservationTest {
         assertEquals("Which cover next?",post0.getString("text"));
         assertEquals("Acoustic",post0.getJSONArray("poll_options").getString(0));
     }
+
+    @Test
+    public void passiveThumbnailUrlExtractionAndRichProtoEntities() throws Exception {
+        assertEquals("R3ivYDQS5Po", Artwork.extractThumbnailVideoId("i.ytimg.com", "/vi/R3ivYDQS5Po/mqdefault.jpg"));
+        assertEquals("R3ivYDQS5Po", Artwork.extractThumbnailVideoId("i.ytimg.com", "/vi_webp/R3ivYDQS5Po/hqdefault.webp"));
+        assertEquals("R3ivYDQS5Po", Artwork.extractThumbnailVideoId("i9.ytimg.com", "/vi/R3ivYDQS5Po/maxresdefault.jpg"));
+        assertNull(Artwork.extractThumbnailVideoId("example.com", "/vi/R3ivYDQS5Po/mqdefault.jpg"));
+        assertNull(Artwork.extractThumbnailVideoId("i.ytimg.com", "/vi/short/mqdefault.jpg"));
+        assertNull(Artwork.extractThumbnailVideoId("i.ytimg.com", "/vi/R3ivYDQS5Po/custom.png"));
+
+        // Verify 777.1 EntityBatchUpdate: [445] exact like count (field 12), [62] confirmed like status,
+        // and [274] Most Replayed heatmap (videoId=3, markersList=4) while skipping 777.2 templates.
+        var lc=new java.io.ByteArrayOutputStream();
+        var clc=com.google.protobuf.CodedOutputStream.newInstance(lc);
+        clc.writeString(1,"like_count_key"); clc.writeInt64(12,123456L); clc.flush();
+        var p445=new java.io.ByteArrayOutputStream();
+        var cp445=com.google.protobuf.CodedOutputStream.newInstance(p445);
+        cp445.writeByteArray(445,lc.toByteArray()); cp445.flush();
+        var m1=new java.io.ByteArrayOutputStream();
+        var cm1=com.google.protobuf.CodedOutputStream.newInstance(m1);
+        cm1.writeString(1,"EgtSM2l2WURRUzVQb3oD");
+        cm1.writeByteArray(3,p445.toByteArray()); cm1.flush();
+
+        var ls=new java.io.ByteArrayOutputStream();
+        var cls=com.google.protobuf.CodedOutputStream.newInstance(ls);
+        cls.writeString(1,"like_status_key"); cls.writeUInt32(2,0); cls.flush();
+        var p62=new java.io.ByteArrayOutputStream();
+        var cp62=com.google.protobuf.CodedOutputStream.newInstance(p62);
+        cp62.writeByteArray(62,ls.toByteArray()); cp62.flush();
+        var m2=new java.io.ByteArrayOutputStream();
+        var cm2=com.google.protobuf.CodedOutputStream.newInstance(m2);
+        cm2.writeString(1,"EgtSM2l2WURRUzVQb3oD");
+        cm2.writeByteArray(3,p62.toByteArray()); cm2.flush();
+
+        var mList=new java.io.ByteArrayOutputStream();
+        var cml=com.google.protobuf.CodedOutputStream.newInstance(mList);
+        cml.writeUInt32(1,3); // HEATSEEKER
+        double[] scores={0.2, 0.85, 0.42, 0.91, 0.30};
+        for (int idx=0; idx<scores.length; idx++) {
+            var mk=new java.io.ByteArrayOutputStream();
+            var cmk=com.google.protobuf.CodedOutputStream.newInstance(mk);
+            cmk.writeInt64(3,idx*5000L); cmk.writeInt64(4,5000L); cmk.writeDouble(5,scores[idx]); cmk.flush();
+            cml.writeByteArray(2,mk.toByteArray());
+        }
+        cml.flush();
+        var mm=new java.io.ByteArrayOutputStream();
+        var cmm=com.google.protobuf.CodedOutputStream.newInstance(mm);
+        cmm.writeString(3,"R3ivYDQS5Po");
+        cmm.writeByteArray(4,mList.toByteArray()); cmm.flush();
+        var p274=new java.io.ByteArrayOutputStream();
+        var cp274=com.google.protobuf.CodedOutputStream.newInstance(p274);
+        cp274.writeByteArray(274,mm.toByteArray()); cp274.flush();
+        var m3=new java.io.ByteArrayOutputStream();
+        var cm3=com.google.protobuf.CodedOutputStream.newInstance(m3);
+        cm3.writeString(1,"hm_entity"); cm3.writeByteArray(3,p274.toByteArray()); cm3.flush();
+
+        var batch=new java.io.ByteArrayOutputStream();
+        var cb=com.google.protobuf.CodedOutputStream.newInstance(batch);
+        cb.writeByteArray(1,m1.toByteArray());
+        cb.writeByteArray(1,m2.toByteArray());
+        cb.writeByteArray(1,m3.toByteArray()); cb.flush();
+
+        var fw=new java.io.ByteArrayOutputStream();
+        var cfw=com.google.protobuf.CodedOutputStream.newInstance(fw);
+        cfw.writeByteArray(1,batch.toByteArray());
+        cfw.writeByteArray(2,new byte[2048]);
+        cfw.flush();
+
+        var root=new java.io.ByteArrayOutputStream();
+        var cr=com.google.protobuf.CodedOutputStream.newInstance(root);
+        cr.writeByteArray(777,fw.toByteArray()); cr.flush();
+
+        var obs=FeedObservation.readProtobuf(root.toByteArray(),"next",false,false);
+        assertNotNull(obs);
+        var ent=obs.getJSONObject("entities");
+        assertEquals("R3ivYDQS5Po",ent.getString("video_id"));
+        assertEquals(123456L,ent.getLong("like_count"));
+        assertEquals("like",ent.getString("like_status"));
+        var hm=ent.getJSONObject("heatmap");
+        assertEquals(5000L,hm.getLong("bucket_ms"));
+        assertEquals(5,hm.getJSONArray("scores").length());
+        assertEquals(85,hm.getJSONArray("scores").getInt(1));
+    }
 }

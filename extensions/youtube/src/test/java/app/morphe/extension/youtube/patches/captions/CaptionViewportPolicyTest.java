@@ -42,6 +42,24 @@ public class CaptionViewportPolicyTest {
     }
 
     @Test
+    public void videoScaledFontShrinksProportionallyInMiniplayerAndPip() {
+        // 3x density: 4sp floor = 12px, 13sp legacy floor = 39px, 14sp ref = 42px.
+        float miniplayerLegacy = CaptionViewportPolicy.ordinaryFontPixels(480, 270, 39, 42);
+        float miniplayerScaled = CaptionViewportPolicy.videoScaledFontPixels(480, 270, 12, 42);
+        assertEquals(39f, miniplayerLegacy, 0.01f);
+        assertEquals(270f / 16f, miniplayerScaled, 0.01f);
+        assertTrue(miniplayerScaled < miniplayerLegacy * 0.5f);
+
+        float tinyPip = CaptionViewportPolicy.videoScaledFontPixels(240, 135, 12, 42);
+        assertEquals(12f, tinyPip, 0.01f);
+        // Fullscreen remains identical to ordinary scaling.
+        assertEquals(
+                CaptionViewportPolicy.ordinaryFontPixels(1920, 1080, 39, 42),
+                CaptionViewportPolicy.videoScaledFontPixels(1920, 1080, 12, 42),
+                0.01f);
+    }
+
+    @Test
     public void continuousPortraitSizingUsesTheActualPictureShape() {
         float square = CaptionViewportPolicy.ordinaryFontPixels(504, 504, 13, 14);
         assertEquals(21, square, .001);

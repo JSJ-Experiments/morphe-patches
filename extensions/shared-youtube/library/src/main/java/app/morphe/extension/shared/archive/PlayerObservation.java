@@ -68,6 +68,31 @@ public final class PlayerObservation {
         if (d.hasOwnerChannelName()) out.put("author",ArchiveText.clean(d.getOwnerChannelName(),256));
         if (d.hasLengthSeconds() && d.getLengthSeconds()>0) out.put("duration_ms",1000L*d.getLengthSeconds());
         if (d.hasMusicVideoType()) out.put("music_video_type",d.getMusicVideoType());
+        if (d.hasViewCount() && !d.getViewCount().isEmpty()) out.put("viewCount",ArchiveText.clean(d.getViewCount(),32));
+        if (d.hasIsPrivate() && d.getIsPrivate()) out.put("isPrivate",true);
+        if (d.hasIsLiveContent() && d.getIsLiveContent()) out.put("isLiveContent",true);
+        if (d.hasAllowRatings()) out.put("allowRatings",d.getAllowRatings());
+        if (d.hasIsCrawlable()) out.put("isCrawlable",d.getIsCrawlable());
+        if (d.getKeywordsCount()>0) {
+            JSONArray tags=new JSONArray();
+            for (int i=0;i<Math.min(40,d.getKeywordsCount());i++) {
+                String kw=ArchiveText.clean(d.getKeywords(i),80);
+                if (!kw.isEmpty()) tags.put(kw);
+            }
+            if (tags.length()>0) out.put("tags",tags);
+        }
+        if (d.hasShortDescription() && !d.getShortDescription().isEmpty()) {
+            String desc=ArchiveText.clean(d.getShortDescription(),8000);
+            if (!desc.isEmpty()) {
+                out.put("description",desc);
+                var hashtags=new JSONArray();
+                var m=java.util.regex.Pattern.compile("(?<![\\p{L}\\p{N}_])#[\\p{L}\\p{N}_]{1,64}").matcher(desc);
+                while (m.find() && hashtags.length()<32) hashtags.put(m.group());
+                if (hashtags.length()>0) out.put("hashtags",hashtags);
+                var chapters=ArchiveText.extractChapters(desc);
+                if (chapters.length()>=2) out.put("chapters",chapters);
+            }
+        }
         if (response.hasPlayabilityStatus()) {
             var ps=response.getPlayabilityStatus();
             if (ps.hasStatus()) {
@@ -123,8 +148,13 @@ public final class PlayerObservation {
                 if (exo.hasHighWatermarkMs() && exo.getHighWatermarkMs()>0)
                     cfg.put("high_watermark_ms",exo.getHighWatermarkMs());
             }
-            if (pc.hasAudioConfig() && pc.getAudioConfig().hasMuteOnStart() && pc.getAudioConfig().getMuteOnStart())
-                cfg.put("mute_on_start",true);
+            if (pc.hasAudioConfig()) {
+                var ac=pc.getAudioConfig();
+                if (ac.hasLoudnessDb()) out.put("loudness_db",Math.round(ac.getLoudnessDb()*100.0)/100.0);
+                if (ac.hasPerceptualLoudnessDb())
+                    out.put("perceptual_loudness_db",Math.round(ac.getPerceptualLoudnessDb()*100.0)/100.0);
+                if (ac.hasMuteOnStart() && ac.getMuteOnStart()) cfg.put("mute_on_start",true);
+            }
             if (cfg.length()>0) out.put("player_config",cfg);
         }
         return out;

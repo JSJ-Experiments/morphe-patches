@@ -1803,4 +1803,15 @@ Storage
     <string name="morphe_music_ask_music_save">Save</string>
     <string name="morphe_music_ask_music_saved">Saved %s and copied it as M3U</string>
     <string name="morphe_music_ask_music_replace_message">Replace %s with another song</string>
+    <!-- interaction.archive.listeningArchivePatch (Continue watching & Mix queue) -->
+    <string name="morphe_music_restore_session_title">Continue listening on startup</string>
+    <string name="morphe_music_restore_session_summary">Restores your last playing track and position when YouTube Music starts</string>
+    <string name="morphe_music_restore_session_sync_title">Sync Continue listening across devices</string>
+    <string name="morphe_music_restore_session_sync_summary">Shares your latest track, timestamp, and Mix queue through your archive server so another device can resume where you left off</string>
+    <string name="morphe_music_restore_session_live_title">Live playback position updates</string>
+    <string name="morphe_music_restore_session_live_summary">Sends lightweight playback position updates every 15 seconds while playing for fresher cross-device resume</string>
+    <string name="morphe_music_restore_session_preserve_queue_title">Preserve exact Mix &amp; queue order</string>
+    <string name="morphe_music_restore_session_preserve_queue_summary">Restores the exact saved Mix and Up Next song order on relaunch instead of letting YouTube Music regenerate a new Mix</string>
+    <string name="morphe_music_restore_session_done">Resumed previous session</string>
+    <string name="morphe_music_restore_session_from">Resumed from %s</string>
 </resources>

@@ -793,7 +793,7 @@ public final class PlaybackSessionPatch {
                 cancelStartup();
                 return;
             }
-            dispatchSavedWatch(router, request);
+            dispatchSavedWatch(router, request, Settings.MINIPLAYER_RESTORE_SESSION_PRESERVE_QUEUE.get());
         } catch (Exception ex) {
             cancelStartup();
             Logger.printException(() -> "Could not open the saved video", ex);
@@ -801,9 +801,13 @@ public final class PlaybackSessionPatch {
     }
 
     static void dispatchSavedWatch(CommandRouter router, RestoreRequest request) {
+        dispatchSavedWatch(router, request, false);
+    }
+
+    static void dispatchSavedWatch(CommandRouter router, RestoreRequest request, boolean preserveQueue) {
         var snapshot = request.snapshot();
         var watch = WatchEndpoint.newBuilder().setVideoId(snapshot.videoId());
-        if (snapshot.queueForRestore() == null) {
+        if (snapshot.queueForRestore(preserveQueue) == null) {
             String playlistId = snapshot.usesKeptQueue() && Settings.QUEUE_RESTORE.get()
                     ? Settings.QUEUE_PLAYLIST_ID.get() : snapshot.playlistId();
             if (!playlistId.isEmpty()) {
@@ -836,7 +840,7 @@ public final class PlaybackSessionPatch {
                 cancelStartup();
                 return null;
             }
-            descriptor = applyRestoredWatch(descriptor, request);
+            descriptor = applyRestoredWatch(descriptor, request, Settings.MINIPLAYER_RESTORE_SESSION_PRESERVE_QUEUE.get());
             OpenVideosFullscreenHookPatch.keepVideoMinimized(snapshot.videoId());
             RestoredMiniplayerControls.refresh();
             Logger.printDebug(() -> "Prepared paused playback session in the miniplayer");
@@ -861,9 +865,14 @@ public final class PlaybackSessionPatch {
     }
 
     static Descriptor applyRestoredWatch(Descriptor descriptor, RestoreRequest request) {
+        return applyRestoredWatch(descriptor, request, false);
+    }
+
+    static Descriptor applyRestoredWatch(Descriptor descriptor, RestoreRequest request, boolean preserveQueue) {
         var snapshot = request.snapshot();
-        var queue = snapshot.queueForRestore();
-        if (queue != null && !NativePlaylistQueuePatch.prepareSessionQueue(queue, snapshot.positionMilliseconds())) {
+        var queue = snapshot.queueForRestore(preserveQueue);
+        if (queue != null && !NativePlaylistQueuePatch.prepareSessionQueue(
+                queue, snapshot.positionMilliseconds(), preserveQueue)) {
             descriptor = descriptor.patch_newSessionQueue(queue.upcoming());
         }
         descriptor.patch_startSessionPaused();

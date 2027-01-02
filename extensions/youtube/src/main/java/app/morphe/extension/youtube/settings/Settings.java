@@ -766,6 +766,14 @@ public class Settings extends SharedYouTubeSettings {
     public static final StringSetting BILINGUAL_CAPTION_STYLE = new StringSetting("morphe_bilingual_caption_style_profile", "", true);
     public static final BooleanSetting OVERRIDE_PUBLISHER_CAPTION_STYLES =
             new BooleanSetting("morphe_override_publisher_caption_styles", FALSE);
+    public static final BooleanSetting CAPTION_SCALE_WITH_VIDEO =
+            new BooleanSetting("morphe_caption_scale_with_video", TRUE);
+    public static final BooleanSetting CAPTION_PROTECT_CONTRAST =
+            new BooleanSetting("morphe_caption_protect_contrast", TRUE);
+    public static final BooleanSetting CAPTION_APPLY_BG_TO_PUBLISHER =
+            new BooleanSetting("morphe_caption_apply_bg_to_publisher", TRUE);
+    public static final IntegerSetting CAPTION_MAX_BG_OPACITY =
+            new IntegerSetting("morphe_caption_max_bg_opacity", 100);
     public static final BooleanSetting BILINGUAL_CAPTION_INDEPENDENT =
             new BooleanSetting("morphe_bilingual_caption_independent", FALSE);
     public static final StringSetting BILINGUAL_SECONDARY_CAPTION_STYLE =
@@ -893,6 +901,7 @@ public class Settings extends SharedYouTubeSettings {
     public static final BooleanSetting MINIPLAYER_RESTORE_SESSION = new BooleanSetting("morphe_miniplayer_restore_session", TRUE, true);
     public static final BooleanSetting MINIPLAYER_RESTORE_SESSION_SYNC = new BooleanSetting("morphe_miniplayer_restore_session_sync", TRUE, false, parent(MINIPLAYER_RESTORE_SESSION));
     public static final BooleanSetting MINIPLAYER_RESTORE_SESSION_LIVE = new BooleanSetting("morphe_miniplayer_restore_session_live", TRUE, false, parent(MINIPLAYER_RESTORE_SESSION_SYNC));
+    public static final BooleanSetting MINIPLAYER_RESTORE_SESSION_PRESERVE_QUEUE = new BooleanSetting("morphe_miniplayer_restore_session_preserve_queue", TRUE, false, parent(MINIPLAYER_RESTORE_SESSION));
     public static final BooleanSetting MINIPLAYER_DISABLE_RESUMING = new BooleanSetting("morphe_miniplayer_disable_resuming", FALSE, true, new MiniPlayerDisableResumingAvailability());
     public static final EnumSetting<MiniplayerType> MINIPLAYER_TYPE = new EnumSetting<>("morphe_miniplayer_type", VersionCheckPatch.IS_21_29_OR_GREATER ? MiniplayerType.MODERN_4 : MiniplayerType.DEFAULT, true);
     public static final BooleanSetting MINIPLAYER_DISABLE_DRAG_AND_DROP = new BooleanSetting("morphe_miniplayer_disable_drag_and_drop", FALSE, true, new MiniplayerMovableAvailability());
@@ -1887,6 +1896,8 @@ public class Settings extends SharedYouTubeSettings {
                 1, 100, 1, "%"));
         SeekBarPreference.register(new SeekBarConfig(CAPTION_SCALE,
                 30, 150, 5, "%"));
+        SeekBarPreference.register(new SeekBarConfig(CAPTION_MAX_BG_OPACITY,
+                0, 100, 10, "%"));
         SeekBarPreference.register(new SeekBarConfig(CAPTION_WIDTH,
                 50, 100, 1, "%"));
         SeekBarPreference.register(new SeekBarConfig(CAPTION_POSITION,

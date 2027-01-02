@@ -192,9 +192,12 @@ public final class YouTubeMusicBridge {
         return "";
     }
 
+    public static QueueAccess currentQueueAccess() {
+        return queue.get();
+    }
+
     // Called only after the native operations-manager constructor finishes.
     public static void capture(QueueAccess access) {
-        if (!JamUI.enabled()) return;
         queue = new WeakReference<>(access);
     }
 }

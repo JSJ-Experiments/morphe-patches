@@ -51,8 +51,11 @@ public final class JamPlayback {
         dialog = false;
     }
 
+    public static Router currentRouter() {
+        return router.get();
+    }
+
     public static void capture(Router value) {
-        if (!JamUI.enabled()) return;
         router = new WeakReference<>(value);
     }
 

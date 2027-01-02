@@ -54,4 +54,16 @@ public class PlaybackSessionSnapshotTest {
                 "account", FIRST, 0, PlaybackSessionSnapshot.Kind.VIDEO, "", false, queue));
         assertThrows(JSONException.class, () -> PlaybackSessionSnapshot.fromJson("{\"version\":2}"));
     }
+
+    @Test
+    public void preservePlaylistQueueKeepsExactMixOrderWhenEnabled() {
+        var mixQueue = new PlaybackSessionSnapshot.Queue(List.of(FIRST, SECOND, THIRD), 1, null, 1);
+        var snapshot = new PlaybackSessionSnapshot("account", SECOND, 45_000,
+                PlaybackSessionSnapshot.Kind.VIDEO, "RD" + FIRST, false, mixQueue);
+
+        assertEquals(null, snapshot.queueForRestore());
+        assertEquals(null, snapshot.queueForRestore(false));
+        assertEquals(mixQueue, snapshot.queueForRestore(true));
+        assertEquals(List.of(SECOND, THIRD), snapshot.queueForRestore(true).upcoming());
+    }
 }

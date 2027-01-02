@@ -3055,7 +3055,12 @@ public final class NativePlaylistQueuePatch {
     }
 
     public static boolean prepareSessionQueue(PlaybackSessionSnapshot.Queue saved, long positionMilliseconds) {
-        if (saved.nativeRepeatMode() == null || !isPatchIncluded()
+        return prepareSessionQueue(saved, positionMilliseconds, false);
+    }
+
+    public static boolean prepareSessionQueue(PlaybackSessionSnapshot.Queue saved, long positionMilliseconds,
+                                              boolean allowCapturedPlaylistQueue) {
+        if ((saved.nativeRepeatMode() == null && !allowCapturedPlaylistQueue) || !isPatchIncluded()
                 || !AddToQueuePatch.isNativeQueueEnabled() || ShortsPlayerState.isOpen()) {
             return false;
         }
@@ -3065,7 +3070,8 @@ public final class NativePlaylistQueuePatch {
         if (queue != null) {
             return false;
         }
-        var candidate = PlaylistQueue.fromSavedVideoIds(saved.videoIds(), saved.selectedIndex(), saved.nativeRepeatMode());
+        int repeatMode = saved.nativeRepeatMode() == null ? 0 : saved.nativeRepeatMode();
+        var candidate = PlaylistQueue.fromSavedVideoIds(saved.videoIds(), saved.selectedIndex(), repeatMode);
         expectQueueStart(new QueueStart(candidate, VideoInformation.getVideoId(), positionMilliseconds));
         return true;
     }

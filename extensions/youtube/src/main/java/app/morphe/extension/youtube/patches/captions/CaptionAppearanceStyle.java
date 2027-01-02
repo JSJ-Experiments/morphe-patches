@@ -178,6 +178,61 @@ public final class CaptionAppearanceStyle {
         return resolveColor(inherited, get(Field.WINDOW_COLOR), get(Field.WINDOW_OPACITY), authoredRgb);
     }
 
+    /** Extracts only line/window background overrides so publisher fonts, colors and ruby remain untouched. */
+    CaptionAppearanceStyle backgroundOnly() {
+        if (!overridesColor(Field.LINE_COLOR, Field.LINE_OPACITY)
+                && !overridesColor(Field.WINDOW_COLOR, Field.WINDOW_OPACITY)) {
+            return DEFAULT;
+        }
+        int[] copy = new int[FIELDS.length];
+        Arrays.fill(copy, INHERIT);
+        copy[Field.LINE_COLOR.ordinal()] = get(Field.LINE_COLOR);
+        copy[Field.LINE_OPACITY.ordinal()] = get(Field.LINE_OPACITY);
+        copy[Field.WINDOW_COLOR.ordinal()] = get(Field.WINDOW_COLOR);
+        copy[Field.WINDOW_OPACITY.ordinal()] = get(Field.WINDOW_OPACITY);
+        return new CaptionAppearanceStyle(copy, 1f);
+    }
+
+    /** Pure WCAG sRGB relative luminance in [0.0, 1.0] without Android runtime dependency. */
+    public static double relativeLuminance(int argb) {
+        double r = linearChannel(((argb >>> 16) & 0xFF) / 255.0);
+        double g = linearChannel(((argb >>> 8) & 0xFF) / 255.0);
+        double b = linearChannel((argb & 0xFF) / 255.0);
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+
+    private static double linearChannel(double c) {
+        return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    }
+
+    /** Caps the alpha channel of a background/window color to the user's max opacity percent (0..100). */
+    public static int capOpacity(int argb, int maxOpacityPercent) {
+        int clamped = Math.max(0, Math.min(100, maxOpacityPercent));
+        if (clamped >= 100) return argb;
+        int alpha = argb >>> 24;
+        int cap = (clamped * 255 + 50) / 100;
+        if (alpha <= cap) return argb;
+        return (cap << 24) | (argb & 0xFFFFFF);
+    }
+
+    /**
+     * Prevents low-contrast white-on-white or black-on-black caption boxes.
+     * Preserves transparent/subtle backgrounds (alpha < 64) untouched.
+     */
+    public static int ensureReadableBackground(int bgColor, int fgColor) {
+        int alpha = bgColor >>> 24;
+        if (alpha < 64) return bgColor;
+        double bgLum = relativeLuminance(bgColor);
+        double fgLum = relativeLuminance(fgColor);
+        if (bgLum >= 0.65 && fgLum >= 0.55) {
+            return (alpha << 24) | 0x101010;
+        }
+        if (bgLum <= 0.12 && fgLum <= 0.12 && alpha >= 128) {
+            return (alpha << 24) | 0xE6E6E6;
+        }
+        return bgColor;
+    }
+
     /** An imported font that is missing or cannot be loaded keeps the native font. */
     boolean hasFontOverride() {
         int font = get(Field.FONT);

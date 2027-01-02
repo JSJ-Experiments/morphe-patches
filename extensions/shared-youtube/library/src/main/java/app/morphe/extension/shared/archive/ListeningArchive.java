@@ -160,6 +160,7 @@ public final class ListeningArchive {
         reset();
         recordedAudioKeys.clear();
         offlineProbedVideos.clear();
+        Artwork.clearSessionCache();
         StreamAudioCapture.clear();
         execute(true, db -> {
             db.clear();
@@ -383,6 +384,11 @@ public final class ListeningArchive {
                 text(data.getString(MediaMetadata.METADATA_KEY_TITLE)),
                 text(data.getString(MediaMetadata.METADATA_KEY_ARTIST)), SystemClock.elapsedRealtime());
         if (!BaseVideoInformation.isVideoId(resolvedId)) return;
+        if (SharedYouTubeSettings.ARCHIVE_ART.get()) {
+            android.graphics.Bitmap artBmp = data.getBitmap(MediaMetadata.METADATA_KEY_ART);
+            if (artBmp == null) artBmp = data.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+            Artwork.captureBitmap(generation.get(), resolvedId, artBmp);
+        }
         String album=text(data.getString(MediaMetadata.METADATA_KEY_ALBUM));
         String albumArtist=text(data.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST));
         String composer=text(data.getString(MediaMetadata.METADATA_KEY_COMPOSER));
@@ -667,10 +673,24 @@ public final class ListeningArchive {
             ArchiveOffloadClient.scheduleAutoOffload();
             probeOfflineCacheBridge(db, range.video(), accountId, version);
             db.recordDailySampleIfNeeded(Utils.getContext(), StreamAudioCapture.getStore());
-            if (SharedYouTubeSettings.ARCHIVE_ART.get()) Artwork.schedule(db, version);
+            if (SharedYouTubeSettings.ARCHIVE_ART.get()) {
+                byte[] passiveArt = Artwork.consumePassive(range.video());
+                if (passiveArt != null) db.artworkIfMissing(range.video(), passiveArt);
+                Artwork.schedule(db, version);
+            }
             TextArchive.drain(db, accountId, range.video());
             TextArchive.schedule(db, accountId);
         });
+    }
+
+    static synchronized void receivedPassive(long version, String id, byte[] jpeg) {
+        if (version == generation.get() && enabled() && SharedYouTubeSettings.ARCHIVE_ART.get()) {
+            execute(false, db -> {
+                if (version == generation.get() && enabled()) {
+                    db.artworkIfMissing(id, jpeg);
+                }
+            });
+        }
     }
 
     static synchronized void received(long version, String id, byte[] jpeg) {

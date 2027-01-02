@@ -17,6 +17,8 @@ import android.view.accessibility.CaptioningManager.CaptionStyle;
 
 import androidx.annotation.Nullable;
 
+import app.morphe.extension.youtube.settings.Settings;
+
 
 /** Ordinary caption defaults shared by native windows, external rows and previews. */
 @SuppressWarnings("unused")
@@ -24,6 +26,7 @@ public final class CaptionBaseStyle {
     private static final int LINE_BACKGROUND = 0xCC000000;
     private static final int TRANSPARENT_WINDOW = 0x000000FF;
     private static final int FONT_FLOOR_SP = 13;
+    private static final int VIDEO_SCALE_FONT_FLOOR_SP = 4;
     private static final int FONT_REFERENCE_SP = 14;
 
     private CaptionBaseStyle() {}
@@ -82,9 +85,16 @@ public final class CaptionBaseStyle {
     }
 
     static float fontPixels(DisplayMetrics metrics, float width, float height, int percentage) {
-        final float base = CaptionViewportPolicy.ordinaryFontPixels(width, height,
-                TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, FONT_FLOOR_SP, metrics),
-                TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, FONT_REFERENCE_SP, metrics));
+        return fontPixels(metrics, width, height, percentage, Settings.CAPTION_SCALE_WITH_VIDEO.get());
+    }
+
+    static float fontPixels(DisplayMetrics metrics, float width, float height, int percentage, boolean scaleWithVideo) {
+        final float reference = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, FONT_REFERENCE_SP, metrics);
+        final float floor = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP,
+                scaleWithVideo ? VIDEO_SCALE_FONT_FLOOR_SP : FONT_FLOOR_SP, metrics);
+        final float base = scaleWithVideo
+                ? CaptionViewportPolicy.videoScaledFontPixels(width, height, floor, reference)
+                : CaptionViewportPolicy.ordinaryFontPixels(width, height, floor, reference);
         return CaptionViewportPolicy.scaleFontSize(base, percentage);
     }
 }

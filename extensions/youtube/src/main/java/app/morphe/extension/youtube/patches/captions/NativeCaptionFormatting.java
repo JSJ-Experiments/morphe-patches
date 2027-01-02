@@ -355,16 +355,55 @@ public final class NativeCaptionFormatting {
                 ? CaptionAppearanceStyle.withOpacity(userColor, alpha) : paint;
     }
 
+    private static CaptionAppearanceStyle backgroundAppearance(@Nullable Object cue) {
+        CaptionAppearanceStyle full = forCue(cue);
+        if (full != CaptionAppearanceStyle.DEFAULT) return full;
+        if (!protects(cue) || !Settings.CAPTION_APPLY_BG_TO_PUBLISHER.get() || !CaptionProfiles.stylingAvailable()) {
+            return CaptionAppearanceStyle.DEFAULT;
+        }
+        if (Settings.CAPTION_STYLE.get().isEmpty() && Settings.BILINGUAL_CAPTION_STYLE.get().isEmpty()) {
+            return CaptionAppearanceStyle.DEFAULT;
+        }
+        CaptionAppearanceStyle active = CaptionViewportPatch.useBilingualAppearance()
+                ? CaptionProfiles.bilingualPrimary() : CaptionProfiles.communitySingle();
+        return active.backgroundOnly();
+    }
+
+    private static int foregroundHint(@Nullable CharSequence text, int start, int end) {
+        if (text instanceof Spanned spans && start < end) {
+            ForegroundColorSpan[] fg = spans.getSpans(start, end, ForegroundColorSpan.class);
+            if (fg.length > 0) return fg[fg.length - 1].getForegroundColor();
+        }
+        return Color.WHITE;
+    }
+
+    private static int finalizeBackground(int color, @Nullable CharSequence text, int start, int end) {
+        int result = CaptionAppearanceStyle.capOpacity(color, Settings.CAPTION_MAX_BG_OPACITY.get());
+        if (Settings.CAPTION_PROTECT_CONTRAST.get()) {
+            result = CaptionAppearanceStyle.ensureReadableBackground(result, foregroundHint(text, start, end));
+        }
+        return result;
+    }
+
+    private static int finalizeWindowBackground(int color) {
+        int result = CaptionAppearanceStyle.capOpacity(color, Settings.CAPTION_MAX_BG_OPACITY.get());
+        if (Settings.CAPTION_PROTECT_CONTRAST.get()) {
+            result = CaptionAppearanceStyle.ensureReadableBackground(result, Color.WHITE);
+        }
+        return result;
+    }
+
     public static int resolveAlternateLineBackground(int userColor, @Nullable Object cue) {
         if (!CaptionsActive.captions()) return userColor;
         try {
             final int nativeColor = resolveLineBackground(userColor, cue);
-            CaptionAppearanceStyle appearance = forCue(cue);
+            CaptionAppearanceStyle appearance = backgroundAppearance(cue);
             final boolean override = appearance.overridesColor(Field.LINE_COLOR, Field.LINE_OPACITY);
-            if (!override) return nativeColor;
             // The shared row draw hook paints per-run backgrounds for this cue.
-            return hasSegmentBackgrounds(cue) ? Color.TRANSPARENT
-                    : appearance.lineColor(nativeColor, color(style(cue)) != null);
+            if (override && hasSegmentBackgrounds(cue)) return Color.TRANSPARENT;
+            int resolved = override ? appearance.lineColor(nativeColor, color(style(cue)) != null) : nativeColor;
+            CharSequence full = cue instanceof StableCaptionBlocks.Cue sc ? sc.patch_getOriginalCaptionFull() : null;
+            return finalizeBackground(resolved, full, 0, full == null ? 0 : full.length());
         } catch (Exception ex) {
             Logger.printException(() -> "resolveAlternateLineBackground failure", ex);
             return userColor;
@@ -577,31 +616,57 @@ public final class NativeCaptionFormatting {
             if (replacements.length == 1 && replacements[0] instanceof LegacyOutline
                     && text.getSpanStart(replacements[0]) <= wordStart
                     && text.getSpanEnd(replacements[0]) >= wordEnd) continue;
-            if (!(graphemes != null ? graphemes.isBoundary(wordStart) && graphemes.isBoundary(wordEnd)
-                        && isSafeLegacyOutlineRun(text, wordStart, wordEnd)
-                    : isWholeLegacyOutlineWord(text, wordStart, wordEnd, lineBreaks))
-                    || text.nextSpanTransition(wordStart, wordEnd, MetricAffectingSpan.class) < wordEnd
-                    || replacements.length != 0
-                    || text.getSpans(wordStart, wordEnd, UnderlineSpan.class).length != 0) {
+            if (graphemes == null && !isWholeLegacyOutlineWord(text, wordStart, wordEnd, lineBreaks)) {
+                // Multi-character CJK runs have internal line-break opportunities. Outline each
+                // break segment individually so CJK text keeps its outline while wrapping normally.
+                if (isSafeLegacyOutlineRun(text, wordStart, wordEnd)) {
+                    String segmentText = text.subSequence(wordStart, wordEnd).toString();
+                    lineBreaks.setText(segmentText);
+                    int segStart = lineBreaks.first();
+                    for (int segEnd = lineBreaks.next(); segEnd != BreakIterator.DONE;
+                         segStart = segEnd, segEnd = lineBreaks.next()) {
+                        int absStart = wordStart + segStart, absEnd = wordStart + segEnd;
+                        if (absStart >= absEnd) continue;
+                        if (!applyOutlineSpan(text, absStart, absEnd, color, opacity, appearance)) {
+                            incomplete = true;
+                        }
+                    }
+                    continue;
+                }
                 incomplete = true;
                 continue;
             }
-            var colors = text.getSpans(wordStart, wordEnd, ForegroundColorSpan.class);
-            Integer foreground = null;
-            if (colors.length != 0) {
-                foreground = colors[0].getForegroundColor();
-                if (!hasUniformLegacyForeground(text, wordStart, wordEnd, foreground)) {
-                    incomplete = true;
-                    continue;
-                }
+            if ((graphemes != null && !(graphemes.isBoundary(wordStart) && graphemes.isBoundary(wordEnd)
+                    && isSafeLegacyOutlineRun(text, wordStart, wordEnd)))
+                    || !applyOutlineSpan(text, wordStart, wordEnd, color, opacity, appearance)) {
+                incomplete = true;
             }
-            var outline = newNativeOutline(null, color);
-            if (outline != null) {
-                text.setSpan(new LegacyOutline(outline, resolveOutlineForeground(foreground, appearance), opacity),
-                        wordStart, wordEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            } else incomplete = true;
         }
         return incomplete;
+    }
+
+    private static boolean applyOutlineSpan(Spannable text, int start, int end, int color, int opacity,
+                                            CaptionAppearanceStyle appearance) {
+        ReplacementSpan[] replacements = text.getSpans(start, end, ReplacementSpan.class);
+        if (replacements.length == 1 && replacements[0] instanceof LegacyOutline
+                && text.getSpanStart(replacements[0]) <= start
+                && text.getSpanEnd(replacements[0]) >= end) return true;
+        if (text.nextSpanTransition(start, end, MetricAffectingSpan.class) < end
+                || replacements.length != 0
+                || text.getSpans(start, end, UnderlineSpan.class).length != 0) {
+            return false;
+        }
+        var colors = text.getSpans(start, end, ForegroundColorSpan.class);
+        Integer foreground = null;
+        if (colors.length != 0) {
+            foreground = colors[0].getForegroundColor();
+            if (!hasUniformLegacyForeground(text, start, end, foreground)) return false;
+        }
+        var outline = newNativeOutline(null, color);
+        if (outline == null) return false;
+        text.setSpan(new LegacyOutline(outline, resolveOutlineForeground(foreground, appearance), opacity),
+                start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return true;
     }
 
     static boolean isWholeLegacyOutlineWord(CharSequence text, int start, int end, BreakIterator lineBreaks) {
@@ -835,16 +900,19 @@ public final class NativeCaptionFormatting {
         Object cue = window.patch_getStyledCue();
         final boolean segmented = styled || hasSegmentBackgrounds(cue);
         if (!segmented && window instanceof AlternateWindow) return paint.getAlpha();
-        CaptionAppearanceStyle appearance = forCue(cue);
+        CaptionAppearanceStyle appearance = backgroundAppearance(cue);
         final boolean hasOverride = appearance.overridesColor(Field.LINE_COLOR, Field.LINE_OPACITY);
         int userColor = window.patch_getUserLineColor();
         final int line = !segmented && original != userColor && paint.getShader() == null
                 ? correctSolidLine(original, userColor, cue) : original;
-        if (!segmented && !hasOverride && line == original) return paint.getAlpha();
+        final int adjustedLine = !styled
+                ? finalizeBackground(hasOverride ? appearance.lineColor(segmented ? userColor : line,
+                        !segmented && color(style(cue)) != null) : (segmented ? userColor : line),
+                        text, 0, text.length())
+                : line;
+        if (!segmented && !hasOverride && adjustedLine == original) return paint.getAlpha();
         if (!styled) {
-            final int base = segmented ? userColor : line;
-            drawRowBackground(canvas, rowPath, paint, hasOverride
-                    ? appearance.lineColor(base, !segmented && color(style(cue)) != null) : base);
+            drawRowBackground(canvas, rowPath, paint, adjustedLine);
         } else {
             Spanned spans = (Spanned) text;
             int length = spans.length();
@@ -881,8 +949,9 @@ public final class NativeCaptionFormatting {
     private static int backgroundAt(Spanned text, int start, int end, int defaultColor,
                                     CaptionAppearanceStyle appearance) {
         SegmentBackground[] backgrounds = text.getSpans(start, end, SegmentBackground.class);
-        return backgrounds.length == 0 ? appearance.lineColor(defaultColor)
+        int raw = backgrounds.length == 0 ? appearance.lineColor(defaultColor)
                 : backgrounds[0].resolve(defaultColor, appearance);
+        return finalizeBackground(raw, text, start, end);
     }
 
     static void drawBackgroundRuns(Canvas canvas, Layout layout, Path selection, Paint paint,
@@ -890,7 +959,7 @@ public final class NativeCaptionFormatting {
         CharSequence text = layout.getText();
         for (int start = 0; start < text.length();) {
             int end = text.length();
-            int color = appearance.lineColor(userColor);
+            int color = finalizeBackground(appearance.lineColor(userColor), text, start, end);
             if (text instanceof Spanned spans) {
                 end = spans.nextSpanTransition(start, end, SegmentBackground.class);
                 color = backgroundAt(spans, start, end, userColor, appearance);
@@ -1191,7 +1260,9 @@ public final class NativeCaptionFormatting {
                 markLines(visible, full, frame);
             }
             if ((style != null && style.paintsWindow()) || view.getBackground() instanceof AuthorWindowBackground
-                    || appearance.overridesColor(Field.WINDOW_COLOR, Field.WINDOW_OPACITY)) {
+                    || backgroundAppearance(cue).overridesColor(Field.WINDOW_COLOR, Field.WINDOW_OPACITY)
+                    || Settings.CAPTION_MAX_BG_OPACITY.get() < 100
+                    || Settings.CAPTION_PROTECT_CONTRAST.get()) {
                 view.setBackgroundColor(window.patch_getUserWindowColor());
             }
         } catch (Exception ex) {
@@ -1339,13 +1410,18 @@ public final class NativeCaptionFormatting {
             Window window = (Window) view;
             window.patch_setUserWindowColor(userColor);
             WindowStyle style = windowStyle(style(window.patch_getStyledCue()));
-            CaptionAppearanceStyle appearance = forCue(window.patch_getStyledCue());
+            CaptionAppearanceStyle appearance = backgroundAppearance(window.patch_getStyledCue());
             final boolean override = appearance.overridesColor(Field.WINDOW_COLOR, Field.WINDOW_OPACITY);
-            if (!override && (style == null || !style.paintsWindow())) return false;
-            final int fill = style == null ? appearance.windowColor(userColor)
+            final boolean capped = Settings.CAPTION_MAX_BG_OPACITY.get() < 100
+                    || Settings.CAPTION_PROTECT_CONTRAST.get();
+            if (!override && (style == null || !style.paintsWindow()) && (!capped || Color.alpha(userColor) == 0)) {
+                return false;
+            }
+            final int rawFill = style == null ? appearance.windowColor(userColor)
                     : resolveWindowFill(style, userColor, appearance);
+            final int fill = finalizeWindowBackground(rawFill);
             final int border = style != null && style.border == 1 ? 0xFF000000 | (style.borderColor == null ? 0xFFFFFF : style.borderColor) : 0;
-            if (!override && Color.alpha(fill) == 0 && border == 0 && userColor == 0) return false;
+            if (!override && !capped && Color.alpha(fill) == 0 && border == 0 && userColor == 0) return false;
             if (view.getBackground() instanceof AuthorWindowBackground current) {
                 current.apply(fill, border);
             } else {

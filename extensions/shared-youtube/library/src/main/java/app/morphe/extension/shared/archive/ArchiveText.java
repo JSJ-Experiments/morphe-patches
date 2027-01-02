@@ -19,11 +19,16 @@ final class ArchiveText {
     static void append(ByteArrayOutputStream output,ByteBuffer data,int start) {
         int size=data.position()-start;
         if (start<0 || size<0 || size>1024*1024-output.size()) throw new IllegalArgumentException();
+        appendBounded(output,data,start,size);
+    }
+
+    static void appendBounded(ByteArrayOutputStream output,ByteBuffer data,int start,int count) {
+        if (start<0 || count<=0 || start+count>data.position()) return;
         ByteBuffer copy=data.duplicate();
         copy.position(start);
-        byte[] buffer=new byte[size];
+        byte[] buffer=new byte[count];
         copy.get(buffer);
-        output.write(buffer,0,size);
+        output.write(buffer,0,count);
     }
 
     static String clean(String value,int limit) {

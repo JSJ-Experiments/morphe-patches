@@ -73,6 +73,11 @@ public final class CaptionViewportPolicy {
                 : Math.min(2f * reference, (float) Math.sqrt(reference * proportional));
     }
 
+    /** Video-proportional font size that scales cleanly down to miniplayer and PiP sizes. */
+    static float videoScaledFontPixels(float width, float height, float minReadableFloor, float reference) {
+        return ordinaryFontPixels(width, height, minReadableFloor, reference);
+    }
+
     static float scaleFontSize(float size, int percentage) {
         return percentage == DEFAULT_SCALE_PERCENTAGE ? size : size * percentage / DEFAULT_SCALE_PERCENTAGE;
     }

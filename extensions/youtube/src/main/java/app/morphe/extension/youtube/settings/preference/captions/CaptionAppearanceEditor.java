@@ -538,6 +538,20 @@ public final class CaptionAppearanceEditor {
                 opacity(Field.TEXT_OPACITY, "text_opacity");
             }
             case 2 -> {
+                backgroundPresets();
+                slider(str(PREFIX + "max_bg_opacity"), number(Settings.CAPTION_MAX_BG_OPACITY), 0, 100, 10,
+                        this::percent, value -> save(Settings.CAPTION_MAX_BG_OPACITY, value), true, null);
+                toggle("protect_contrast", Settings.CAPTION_PROTECT_CONTRAST.get(), checked -> {
+                    Settings.CAPTION_PROTECT_CONTRAST.save(checked);
+                    appearanceChanged = true;
+                    updatePreview();
+                });
+                toggle("apply_bg_to_publisher", Settings.CAPTION_APPLY_BG_TO_PUBLISHER.get(), checked -> {
+                    Settings.CAPTION_APPLY_BG_TO_PUBLISHER.save(checked);
+                    appearanceChanged = true;
+                    updatePreview();
+                });
+                divider(controls);
                 heading(str(PREFIX + "line_group"));
                 options(Field.LINE_COLOR, "line_color", false);
                 opacity(Field.LINE_OPACITY, "opacity");
@@ -579,6 +593,12 @@ public final class CaptionAppearanceEditor {
         slider(str("morphe_caption_size_slider_title"), scale, 30, 150, 5,
                 this::percent, value -> save(scaling, value), true,
                 matchesSize ? str(PREFIX + "matches_primary", percent(scale)) : null);
+        toggle("scale_with_video", Settings.CAPTION_SCALE_WITH_VIDEO.get(), checked -> {
+            Settings.CAPTION_SCALE_WITH_VIDEO.save(checked);
+            appearanceChanged = true;
+            updatePreview();
+        });
+        controls.addView(secondaryLabel(context, str(PREFIX + "scale_with_video_summary")));
         if (!full) return;
         if (independent()) {
             divider(controls);
@@ -628,6 +648,66 @@ public final class CaptionAppearanceEditor {
         }
     }
 
+    private void backgroundPresets() {
+        heading(str(PREFIX + "bg_presets"));
+        CaptionAppearanceStyle current = editStyle();
+        int maxOp = number(Settings.CAPTION_MAX_BG_OPACITY);
+        int activePreset = detectBackgroundPreset(current, primaryStyle(), maxOp);
+        LinearLayout row = segments(context);
+        segment(row, str(PREFIX + "bg_preset_default"), activePreset == 0, () -> applyBackgroundPreset(0));
+        segment(row, str(PREFIX + "bg_preset_subtle"), activePreset == 1, () -> applyBackgroundPreset(1));
+        segment(row, str(PREFIX + "bg_preset_transparent"), activePreset == 2, () -> applyBackgroundPreset(2));
+        segment(row, str(PREFIX + "bg_preset_high_contrast"), activePreset == 3, () -> applyBackgroundPreset(3));
+        controls.addView(row);
+    }
+
+    private static int detectBackgroundPreset(CaptionAppearanceStyle edit, CaptionAppearanceStyle primary, int maxOp) {
+        int lc = edit.get(Field.LINE_COLOR), lo = edit.get(Field.LINE_OPACITY);
+        int wc = primary.get(Field.WINDOW_COLOR), wo = primary.get(Field.WINDOW_OPACITY);
+        if (lc == -1 && lo == -1 && wc == -1 && wo == -1 && maxOp == 100) return 0;
+        if (lc == 1 && lo == 4 && wo == 0 && maxOp == 50) return 1;
+        if (lo == 0 && wo == 0 && maxOp == 0) return 2;
+        if (lc == 1 && lo == 9 && wc == 1 && wo == 5 && maxOp == 100) return 3;
+        return -1;
+    }
+
+    private void applyBackgroundPreset(int preset) {
+        CaptionAppearanceStyle nextEdit = editStyle();
+        CaptionAppearanceStyle nextPrimary = primaryStyle();
+        int maxOp = 100;
+        switch (preset) {
+            case 0 -> { // Default
+                nextEdit = nextEdit.with(Field.LINE_COLOR, -1).with(Field.LINE_OPACITY, -1)
+                        .with(Field.SHADOW, -1);
+                nextPrimary = nextPrimary.with(Field.WINDOW_COLOR, -1).with(Field.WINDOW_OPACITY, -1);
+            }
+            case 1 -> { // Subtle
+                nextEdit = nextEdit.with(Field.LINE_COLOR, 1).with(Field.LINE_OPACITY, 4)
+                        .with(Field.SHADOW, 1);
+                nextPrimary = nextPrimary.with(Field.WINDOW_COLOR, -1).with(Field.WINDOW_OPACITY, 0);
+                maxOp = 50;
+            }
+            case 2 -> { // Transparent
+                nextEdit = nextEdit.with(Field.LINE_COLOR, -1).with(Field.LINE_OPACITY, 0)
+                        .with(Field.SHADOW, CaptionAppearanceStyle.OUTLINE);
+                nextPrimary = nextPrimary.with(Field.WINDOW_COLOR, -1).with(Field.WINDOW_OPACITY, 0);
+                maxOp = 0;
+            }
+            case 3 -> { // High contrast
+                nextEdit = nextEdit.with(Field.LINE_COLOR, 1).with(Field.LINE_OPACITY, 9)
+                        .with(Field.TEXT_COLOR, 0);
+                nextPrimary = nextPrimary.with(Field.WINDOW_COLOR, 1).with(Field.WINDOW_OPACITY, 5);
+            }
+        }
+        saveStyle(nextEdit);
+        String primaryEncoded = (independent() && secondary ? nextPrimary : editStyle()
+                .with(Field.WINDOW_COLOR, nextPrimary.get(Field.WINDOW_COLOR))
+                .with(Field.WINDOW_OPACITY, nextPrimary.get(Field.WINDOW_OPACITY))).encode();
+        styles.put(style(), primaryEncoded);
+        save(Settings.CAPTION_MAX_BG_OPACITY, maxOp);
+        render(false);
+    }
+
     private void setOrder(boolean below) {
         Settings.BILINGUAL_PRIMARY_BELOW.save(below);
         appearanceChanged = true;
@@ -645,7 +725,9 @@ public final class CaptionAppearanceEditor {
         }
         preview.update(number(size()), full ? number(width()) : 100, full ? number(position()) : -1,
                 full && automaticWidth(), dual, first, second, independent() && Settings.BILINGUAL_PRIMARY_BELOW.get(),
-                independent() ? number(Settings.BILINGUAL_CAPTION_GAP) : -1);
+                independent() ? number(Settings.BILINGUAL_CAPTION_GAP) : -1,
+                number(Settings.CAPTION_MAX_BG_OPACITY), Settings.CAPTION_SCALE_WITH_VIDEO.get(),
+                Settings.CAPTION_PROTECT_CONTRAST.get());
     }
 
     private void heading(String title) {

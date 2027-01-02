@@ -138,9 +138,17 @@ public record PlaybackSessionSnapshot(String account, String videoId, long posit
 
     @Nullable
     Queue queueForRestore() {
-        // A saved playlist or Mix ID keeps the native panel and its continuation available.
-        // A Morphe-managed local queue still uses its saved order even if a source ID is present.
-        return queue != null && (playlistId.isEmpty() || queue.nativeRepeatMode() != null) ? queue : null;
+        return queueForRestore(false);
+    }
+
+    @Nullable
+    Queue queueForRestore(boolean preservePlaylistQueue) {
+        if (queue == null) return null;
+        // A Morphe-managed local queue always uses its saved order even if a source ID is present.
+        if (playlistId.isEmpty() || queue.nativeRepeatMode() != null) return queue;
+        // When Mix / playlist queue preservation is enabled, restore the exact captured track order
+        // instead of letting YouTube regenerate a fresh Mix for the playlist ID.
+        return preservePlaylistQueue && queue.videoIds().size() > 1 ? queue : null;
     }
 
     boolean hadCaptionsEnabled() {

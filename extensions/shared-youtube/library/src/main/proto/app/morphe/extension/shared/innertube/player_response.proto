@@ -38,11 +38,18 @@ message VideoDetails {
   optional string videoId = 1;
   optional string title = 15;
   optional int32 lengthSeconds = 16;
+  repeated string keywords = 18;
   optional string channelId = 19;
+  optional string shortDescription = 21;
+  optional bool isCrawlable = 22;
   optional ThumbnailList thumbnail = 25;
+  optional bool allowRatings = 31;
+  optional string viewCount = 32;
   optional string ownerChannelName = 33;
+  optional bool isPrivate = 37;
   // MusicVideoType of YouTube Music, such as 1 for a song and 2 for a music video.
   optional int32 musicVideoType = 40;
+  optional bool isLiveContent = 41;
 }
 
 message ThumbnailList {
@@ -141,6 +148,8 @@ message PlayerConfig {
 }
 
 message AudioConfig {
+  optional float loudnessDb = 1;
+  optional float perceptualLoudnessDb = 3;
   optional bool muteOnStart = 4;
 }
 

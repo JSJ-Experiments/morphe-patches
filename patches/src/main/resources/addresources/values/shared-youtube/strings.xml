@@ -635,9 +635,11 @@ The ID of the video you watch is sent to the Return YouTube Dislike API, and you
     <string name="morphe_discord_rpc_state_template_title">Second line</string>
     <string name="morphe_discord_rpc_templates_category_title">Text</string>
     <!-- interaction.archive.listeningArchivePatch -->
-    <string name="morphe_settings_group_archive_title">Archive &amp; Offload</string>
-    <string name="morphe_archive_screen_title">Listening archive</string>
-    <string name="morphe_archive_screen_summary">Passive audio cache, history, storage dashboard and server offload</string>
+    <string name="morphe_settings_group_archive_title">JadenJSJ</string>
+    <string name="morphe_archive_screen_title">JadenJSJ</string>
+    <string name="morphe_archive_screen_summary">Listening archive, Continue watching &amp; Mix restore, subtitle tweaks and server offload</string>
+    <string name="morphe_jsj_continue_watching_category_title">Continue watching &amp; Mix queue</string>
+    <string name="morphe_jsj_captions_category_title">Subtitles</string>
     <string name="morphe_archive_capture_category_title">Capture &amp; local cache</string>
     <string name="morphe_archive_offload_category_title">Server offload &amp; settings sync</string>
     <string name="morphe_archive_data_category_title">Export &amp; maintenance</string>
@@ -656,8 +658,8 @@ The ID of the video you watch is sent to the Return YouTube Dislike API, and you
     <string name="morphe_archive_audio_summary">Reuse audio already streamed during playback without extra downloads. Reads Smart Downloads cache when available</string>
     <string name="morphe_archive_audio_max_mb_title">Audio staging cache limit (MB)</string>
     <string name="morphe_archive_audio_max_mb_summary">Megabytes, from 16 to 4096. Offloaded tracks are evicted first</string>
-    <string name="morphe_archive_art_title">Smart thumbnail downloads</string>
-    <string name="morphe_archive_art_summary">Fetch covers for up to 200 recent items on unmetered Wi-Fi and keep scrub previews already loaded by the app</string>
+    <string name="morphe_archive_art_title">Smart thumbnail capture</string>
+    <string name="morphe_archive_art_summary">Passively save loaded covers on any network, keep scrub previews, and fetch missing covers for up to 200 recent items</string>
     <string name="morphe_archive_max_minutes_title">Maximum duration for capture</string>
     <string name="morphe_archive_max_minutes_summary">Minutes, from 0 (unlimited) to 1440. Longer plays still appear in history</string>
     <string name="morphe_archive_charging_title">Only while charging</string>

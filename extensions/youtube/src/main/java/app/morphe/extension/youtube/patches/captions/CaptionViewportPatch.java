@@ -246,8 +246,13 @@ public final class CaptionViewportPatch {
         NekoCapPlayback.onPlayerLayout(player);
     }
 
+    private static boolean isActiveCaptionViewport() {
+        return CaptionVideoGeometry.isRegularCaptionViewport()
+                || (Settings.CAPTION_SCALE_WITH_VIDEO.get() && CaptionVideoGeometry.isCompactCaptionViewport());
+    }
+
     static void onViewportLayout(ViewGroup viewport) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !CaptionVideoGeometry.isRegularCaptionViewport()) return;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !isActiveCaptionViewport()) return;
         if (CaptionVideoGeometry.bindViewport(viewport)) {
             visibleVideo = null;
         }
@@ -269,7 +274,7 @@ public final class CaptionViewportPatch {
     }
 
     private static void refreshVideoBounds(@Nullable ViewGroup viewport) {
-        if (viewport == null || !CaptionVideoGeometry.isRegularCaptionViewport()) return;
+        if (viewport == null || !isActiveCaptionViewport()) return;
         final double aspect = CaptionVideoGeometry.formats.aspect();
         Bounds bounds = CaptionVideoGeometry.bounds(viewport, aspect);
         int measuredWidth = viewport.getMeasuredWidth(), measuredHeight = viewport.getMeasuredHeight();
@@ -279,6 +284,11 @@ public final class CaptionViewportPatch {
         visibleVideoAspect = aspect;
         if (Objects.equals(visibleVideo, bounds) && (bounds == null || !sizeChanged)) return;
         visibleVideo = bounds;
+        if (Settings.CAPTION_SCALE_WITH_VIDEO.get()) {
+            for (int i = 0; i < viewport.getChildCount(); i++) {
+                refreshBoundFontSize(viewport.getChildAt(i));
+            }
+        }
         requestViewportMeasurement(viewport);
     }
 
@@ -314,14 +324,39 @@ public final class CaptionViewportPatch {
         if (viewport == null) return;
         for (int i = 0; i < viewport.getChildCount(); i++) {
             View window = viewport.getChildAt(i);
+            refreshBoundFontSize(window);
+            if (window instanceof NativeCaptionFormatting.Window styled) {
+                window.setBackgroundColor(styled.patch_getUserWindowColor());
+            }
             if (window instanceof StableCaptionBlocks.Window) window.forceLayout();
+            window.invalidate();
         }
         viewport.requestLayout();
     }
 
     public static float scaleFontSize(View view, float size) {
-        // In system style mode YouTube already applied the Android caption scale.
-        if (!CaptionsActive.morpheStyle()) return size;
+        // In system style mode YouTube already applied the Android caption scale; still honor
+        // video-proportional shrinking in miniplayer/PiP when Scale with video is enabled.
+        if (!CaptionsActive.morpheStyle()) {
+            float applied = size;
+            if (Settings.CAPTION_SCALE_WITH_VIDEO.get() && CaptionVideoGeometry.isCompactCaptionViewport()
+                    && view.getParent() instanceof ViewGroup parent
+                    && parent.getMeasuredWidth() > 0 && parent.getMeasuredHeight() > 0) {
+                Bounds video = contentBounds(parent);
+                var metrics = view.getResources().getDisplayMetrics();
+                float pixels = CaptionBaseStyle.fontPixels(metrics,
+                        video == null ? parent.getMeasuredWidth() : video.width(),
+                        video == null ? parent.getMeasuredHeight() : video.height(), 100, true);
+                float compactSp = pixelsToSp(pixels, metrics);
+                if (Float.isFinite(compactSp) && compactSp > 0) applied = Math.min(size, compactSp);
+            }
+            if (view instanceof NativeCaptionFormatting.Window) {
+                FontSize previous = fontSizes.get(view);
+                if (previous == null || previous.raw != size || previous.applied != applied)
+                    fontSizes.put(view, new FontSize(size, applied));
+            }
+            return applied;
+        }
         float applied = resolvedFontSize(view, size);
         if (view instanceof NativeCaptionFormatting.Window) {
             FontSize previous = fontSizes.get(view);
@@ -336,11 +371,13 @@ public final class CaptionViewportPatch {
                 ? Settings.BILINGUAL_CAPTION_SCALE : Settings.CAPTION_SCALE);
         final boolean publisher = NativeCaptionFormatting.protectsWindow(view);
         final boolean override = publisher && CaptionProfiles.overridePublisherStyles();
+        final boolean compactScale = Settings.CAPTION_SCALE_WITH_VIDEO.get()
+                && CaptionVideoGeometry.isCompactCaptionViewport();
         if (view instanceof NativeCaptionFormatting.Window window
                 && view.getParent() instanceof ViewGroup parent
-                && (parent instanceof CaptionPosition.Viewport || view instanceof NativeCaptionFormatting.AlternateWindow)
+                && (parent instanceof CaptionPosition.Viewport || view instanceof NativeCaptionFormatting.AlternateWindow || compactScale)
                 && parent.getMeasuredWidth() > 0 && parent.getMeasuredHeight() > 0
-                && (override || NativeCaptionFormatting.ordinary(window.patch_getStyledCue()))) {
+                && (compactScale || override || NativeCaptionFormatting.ordinary(window.patch_getStyledCue()))) {
             Bounds video = contentBounds(parent);
             var metrics = view.getResources().getDisplayMetrics();
             final float pixels = CaptionBaseStyle.fontPixels(metrics,
@@ -353,9 +390,12 @@ public final class CaptionViewportPatch {
 
     static void refreshBoundFontSize(View view) {
         FontSize previous = fontSizes.get(view);
-        if (previous != null && view instanceof NativeCaptionFormatting.Window window
-                && previous.applied != resolvedFontSize(view, previous.raw))
-            window.patch_setCaptionFontSize(previous.raw);
+        if (previous != null && view instanceof NativeCaptionFormatting.Window window) {
+            float target = CaptionsActive.morpheStyle()
+                    ? resolvedFontSize(view, previous.raw)
+                    : scaleFontSize(view, previous.raw);
+            if (previous.applied != target) window.patch_setCaptionFontSize(previous.raw);
+        }
     }
 
     /** Change the native presenter's font argument before the existing user-scale setter. */

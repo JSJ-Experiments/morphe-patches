@@ -17,9 +17,13 @@ import app.morphe.patches.shared.misc.mediasession.addSetPlaybackStateHook
 import app.morphe.patches.shared.misc.mediasession.mediaSessionHookPatch
 import app.morphe.patches.shared.misc.request.hookMediaRequest
 import app.morphe.patches.shared.misc.request.hookMediaResponseChunk
+import app.morphe.patches.shared.misc.settings.preference.PreferenceCategory
+import app.morphe.patches.shared.misc.settings.preference.PreferenceScreenPreference
+import app.morphe.patches.shared.misc.settings.preference.SwitchPreference
 
 private const val HOOK = "Lapp/morphe/extension/music/patches/ArchiveHook;"
 private const val STREAM_CAPTURE = "Lapp/morphe/extension/shared/archive/StreamAudioCapture;"
+private const val SESSION_HOOK = "Lapp/morphe/extension/music/patches/MusicPlaybackSessionPatch;"
 
 private val archiveHooks = patch {
     dependsOn(
@@ -34,6 +38,9 @@ private val archiveHooks = patch {
         MusicActivityOnCreateFingerprint.method.addInstruction(
             0, "invoke-static { p0 }, Lapp/morphe/extension/shared/archive/ListeningArchive;->onCreate(Landroid/app/Activity;)V"
         )
+        MusicActivityOnCreateFingerprint.method.addInstruction(
+            1, "invoke-static { p0 }, ${SESSION_HOOK}->onCreate(Landroid/app/Activity;)V"
+        )
         musicVideoTimeHook(HOOK, "onTick")
         app.morphe.patches.music.interaction.audioducking.AudioFocusChangeFingerprint.method.addInstruction(
             0, "invoke-static/range { p1 .. p1 }, Lapp/morphe/extension/shared/archive/ListeningArchive;->focusChanged(I)V"
@@ -42,6 +49,19 @@ private val archiveHooks = patch {
         addSetPlaybackStateHook("${HOOK}->onPlaybackState(Landroid/media/session/PlaybackState;)V")
         hookMediaRequest("${STREAM_CAPTURE}->onMediaRequest")
         hookMediaResponseChunk("${STREAM_CAPTURE}->onMediaResponseChunk")
+
+        PreferenceScreen.ARCHIVE.addPreferences(
+            PreferenceCategory(
+                key = "morphe_jsj_continue_watching_category",
+                sorting = PreferenceScreenPreference.Sorting.UNSORTED,
+                preferences = setOf(
+                    SwitchPreference("morphe_music_restore_session", summary = true),
+                    SwitchPreference("morphe_music_restore_session_sync", summary = true),
+                    SwitchPreference("morphe_music_restore_session_live", summary = true),
+                    SwitchPreference("morphe_music_restore_session_preserve_queue", summary = true),
+                )
+            )
+        )
     }
 }
 

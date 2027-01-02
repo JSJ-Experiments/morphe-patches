@@ -29,7 +29,7 @@ public final class ArchiveResponse extends UrlRequest.Callback {
     private final boolean comments=SharedYouTubeSettings.ARCHIVE_COMMENTS.get();
     private final boolean search=SharedYouTubeSettings.ARCHIVE_SEARCHES.get();
     private ByteArrayOutputStream bytes;
-    private boolean skipped;
+    private boolean skipped, truncated, isProto;
     private java.lang.ref.WeakReference<ByteBuffer> lastBuffer;
     private int resume;
 
@@ -43,12 +43,18 @@ public final class ArchiveResponse extends UrlRequest.Callback {
     public static UrlRequest.Callback wrap(String url,UrlRequest.Callback target) {
         if (target==null || target instanceof ArchiveResponse || url==null || url.length()>16384
                 || !(url.contains("/youtubei/v1/") || url.contains("/api/timedtext")
-                || url.contains("/complete/search"))) return target;
+                || url.contains("/complete/search") || url.contains("ytimg.com/vi")
+                || url.contains("img.youtube.com/vi"))) return target;
         try {
             if (!ListeningArchive.enabled() || ListeningArchive.profileEpoch()==null) return target;
             URI uri=URI.create(url);
             if (!"https".equals(uri.getScheme()) || uri.getUserInfo()!=null || uri.getPort()!=-1) return target;
             String host=uri.getHost(),path=uri.getRawPath();
+            if (SharedYouTubeSettings.ARCHIVE_ART.get()) {
+                String thumbVid=Artwork.extractThumbnailVideoId(host,path);
+                if (thumbVid!=null && !Artwork.hasCapturedRecently(thumbVid))
+                    return new ArchiveResponse(target,"thumbnail",thumbVid,null);
+            }
             if ("/complete/search".equals(path) && SharedYouTubeSettings.ARCHIVE_SEARCHES.get()
                     && ("suggestqueries.google.com".equals(host) || "www.youtube.com".equals(host)))
                 return new ArchiveResponse(target,"complete/search","",null);
@@ -66,9 +72,14 @@ public final class ArchiveResponse extends UrlRequest.Callback {
             String endpoint=path.substring("/youtubei/v1/".length());
             return switch(endpoint) {
                 case "player","next","get_watch","browse","browse/edit_playlist","get_queue","music/get_queue",
-                     "reel/reel_watch_sequence","reel/reel_item_watch",
-                     "notification/get_notification_menu","feedback" ->
+                     "reel/reel_watch_sequence","reel/reel_item_watch","updated_metadata","get_transcript",
+                     "get_panel","playlist/get_add_to_playlist","guide","music/get_music_commentary",
+                     "notification/get_notification_menu","feedback",
+                     "like/like","like/dislike","like/removelike",
+                     "subscription/subscribe","subscription/unsubscribe" ->
                         new ArchiveResponse(target,endpoint,"",null);
+                case "comment/get_comments" -> SharedYouTubeSettings.ARCHIVE_COMMENTS.get()
+                        ?new ArchiveResponse(target,endpoint,"",null):target;
                 case "search","music/get_search_suggestions" -> SharedYouTubeSettings.ARCHIVE_SEARCHES.get()
                         ?new ArchiveResponse(target,endpoint,"",null):target;
                 default -> target;
@@ -104,25 +115,46 @@ public final class ArchiveResponse extends UrlRequest.Callback {
     }
     @Override public void onReadCompleted(UrlRequest r,UrlResponseInfo i,ByteBuffer data) throws Exception {
         try {
-            if (!skipped) {
+            if (!skipped && !truncated) {
                 int start=lastBuffer!=null && lastBuffer.get()==data ? resume : 0;
                 int count=data.position()-start;
-                if (count<0 || count>MAX || !valid()) drop();
+                if (count<0 || !valid()) drop();
                 else if (count>0) {
                     if (bytes==null) {
                         byte first=data.get(start);
                         boolean allowProto="player".equals(kind) || "browse/edit_playlist".equals(kind)
                                 || "browse".equals(kind) || "next".equals(kind) || "get_watch".equals(kind)
                                 || "search".equals(kind) || "get_queue".equals(kind) || "music/get_queue".equals(kind)
-                                || "reel/reel_watch_sequence".equals(kind) || "reel/reel_item_watch".equals(kind);
-                        if (first!='{' && first!='[' && first!='<' && !allowProto) skipped=true;
+                                || "reel/reel_watch_sequence".equals(kind) || "reel/reel_item_watch".equals(kind)
+                                || "updated_metadata".equals(kind) || "get_transcript".equals(kind)
+                                || "get_panel".equals(kind) || "comment/get_comments".equals(kind)
+                                || "playlist/get_add_to_playlist".equals(kind) || "guide".equals(kind)
+                                || "music/get_music_commentary".equals(kind) || "thumbnail".equals(kind)
+                                || kind.startsWith("like/") || kind.startsWith("subscription/");
+                        boolean textStart=first=='{' || first=='[' || first=='<';
+                        if (!textStart && !allowProto) skipped=true;
                         else if (active.incrementAndGet()>4) {
                             active.decrementAndGet();
                             skipped=true;
-                        } else bytes=new ByteArrayOutputStream(Math.min(count,32768));
+                        } else {
+                            isProto=!textStart;
+                            bytes=new ByteArrayOutputStream(Math.min(count,32768));
+                        }
                     }
                     if (bytes!=null) {
-                        ArchiveText.append(bytes,data,start);
+                        int cap="thumbnail".equals(kind)?Artwork.MAX_PASSIVE_RAW_BYTES:MAX;
+                        int avail=cap-bytes.size();
+                        if (count<=avail) {
+                            ArchiveText.append(bytes,data,start);
+                        } else if (isProto && !"thumbnail".equals(kind) && !"player".equals(kind)
+                                && !"reel/reel_item_watch".equals(kind) && !"browse/edit_playlist".equals(kind)) {
+                            // Android /browse, /next, /search append 2-9 MB Litho templates in field 777.2 at the end.
+                            // Keep the first 1 MiB (which holds 100% of contents, header, panels, and 777.1 entities).
+                            if (avail>0) ArchiveText.appendBounded(bytes,data,start,avail);
+                            truncated=true;
+                        } else {
+                            drop();
+                        }
                     }
                 }
             }
@@ -325,6 +357,25 @@ public final class ArchiveResponse extends UrlRequest.Callback {
                     } catch (Exception ignored) {}
                 }
             }
+            var entities=summary.optJSONObject("entities");
+            if (entities!=null) {
+                String evVid=entities.optString("video_id","");
+                if (AudioSegmentStore.isSafeVideoId(evVid)) {
+                    try {
+                        JSONObject meta=new JSONObject().put("source","next_entities");
+                        if (entities.has("like_count")) meta.put("likeCount",entities.getLong("like_count"));
+                        if (entities.has("like_status")) meta.put("like_status",entities.getString("like_status"));
+                        if (entities.has("comment_count")) meta.put("commentCount",entities.getString("comment_count"));
+                        if (entities.has("chapters")) meta.put("chapters",entities.getJSONArray("chapters"));
+                        if (entities.has("heatmap")) meta.put("heatmap",entities.getJSONObject("heatmap"));
+                        if (entities.has("marker_counts")) meta.put("marker_counts",entities.getJSONObject("marker_counts"));
+                        if (meta.length()>1) {
+                            String mBody=meta.toString();
+                            if (mBody.length()<=32000) TextArchive.passive(db,scope,evVid,mBody,null,null);
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
         });
     }
 
@@ -334,12 +385,41 @@ public final class ArchiveResponse extends UrlRequest.Callback {
             var scope=new TextArchive.Scope(ListeningArchive.historyAccount(),guard.owner(),guard.profile(),guard.generation());
             if (!scope.valid() || scope.account().isEmpty()) return;
             byte[] raw=bytes.toByteArray();
+            if ("thumbnail".equals(kind)) {
+                Artwork.onPassiveBytes(guard,video,raw);
+                return;
+            }
             if ("browse/edit_playlist".equals(kind)) {
                 var ids=FeedObservation.addedVideos(raw);
                 if (!ids.isEmpty()) ListeningArchive.execute(false,db->{
                     if (!scope.valid() || !scope.account().equals(ListeningArchive.historyAccount())) return;
                     for (String id:ids) db.recordEvent(System.currentTimeMillis(),"playlist_added",id,"{}",scope.account());
                 });
+                return;
+            }
+            if (kind.startsWith("like/") || kind.startsWith("subscription/")) {
+                String evKind=switch(kind) {
+                    case "like/like" -> "like";
+                    case "like/dislike" -> "dislike";
+                    case "like/removelike" -> "unlike";
+                    case "subscription/subscribe" -> "subscribe";
+                    case "subscription/unsubscribe" -> "unsubscribe";
+                    default -> "";
+                };
+                if (!evKind.isEmpty()) {
+                    JSONObject summary=raw.length>0 && raw[0]=='{'
+                            ?FeedObservation.read(new JSONObject(new String(raw,java.nio.charset.StandardCharsets.UTF_8)),kind,false,false)
+                            :FeedObservation.readProtobuf(raw,kind,false,false);
+                    String targetVid="";
+                    if (summary!=null && summary.optJSONObject("entities")!=null)
+                        targetVid=summary.optJSONObject("entities").optString("video_id","");
+                    String fVid=AudioSegmentStore.isSafeVideoId(targetVid)?targetVid:"";
+                    String fPayload=summary!=null && summary.toString().length()<=4096?summary.toString():"{}";
+                    ListeningArchive.execute(false,db->{
+                        if (!scope.valid() || !scope.account().equals(ListeningArchive.historyAccount())) return;
+                        db.recordEvent(System.currentTimeMillis(),evKind,fVid,fPayload,scope.account());
+                    });
+                }
                 return;
             }
             if ("player".equals(kind) && raw[0]!='{') {
