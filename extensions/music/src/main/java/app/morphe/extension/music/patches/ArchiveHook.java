@@ -1,6 +1,7 @@
 package app.morphe.extension.music.patches;
 
 import android.media.MediaMetadata;
+import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 
 import androidx.annotation.Nullable;
@@ -31,12 +32,16 @@ public final class ArchiveHook {
         }
     }
 
-    public static void onPlaybackState(@Nullable PlaybackState state) {
+    public static void onPlaybackState(@Nullable MediaSession session, @Nullable PlaybackState state) {
         try {
-            MusicPlaybackSessionPatch.onPlaybackState(state);
+            MusicPlaybackSessionPatch.onPlaybackState(session, state);
             ListeningArchive.onPlaybackState(state);
         } catch (RuntimeException ex) {
             Logger.printException(() -> "Archive playback state hook failed", ex);
         }
+    }
+
+    public static void onPlaybackState(@Nullable PlaybackState state) {
+        onPlaybackState(null, state);
     }
 }

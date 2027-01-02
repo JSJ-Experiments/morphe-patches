@@ -48,6 +48,16 @@ internal fun addSetPlaybackStateHook(extensionMethod: String) {
     setPlaybackStateHooks += Hook(extensionMethod)
 }
 
+/**
+ * Calls an extension method before each `MediaSession.setPlaybackState`.
+ *
+ * @param extensionMethod Static method descriptor that takes the `MediaSession` and the
+ *                        `PlaybackState`.
+ */
+internal fun addSetPlaybackStateWithSessionHook(extensionMethod: String) {
+    setPlaybackStateHooks += Hook(extensionMethod, passSession = true)
+}
+
 internal val mediaSessionHookPatch = patch(
     description = "Hooks the metadata and the playback state that the app gives to its media session."
 ) {

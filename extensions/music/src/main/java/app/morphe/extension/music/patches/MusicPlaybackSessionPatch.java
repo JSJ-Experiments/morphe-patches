@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.Application;
 import android.content.Context;
 import android.content.Intent;
+import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.Bundle;
@@ -183,10 +184,17 @@ public final class MusicPlaybackSessionPatch {
     };
 
     private static WeakReference<Activity> owner = new WeakReference<>(null);
+    private static volatile WeakReference<MediaSession> mediaSession = new WeakReference<>(null);
     @Nullable private static AtomicFile storage;
     @Nullable private static volatile SessionSnapshot saved;
     @Nullable private static volatile QueueSnapshot latestQueue;
     private static volatile long lastQueueCaptureElapsed;
+    private static volatile int lastPlaybackState = PlaybackState.STATE_NONE;
+    @Nullable private static volatile String restoredVideoId;
+    private static volatile boolean restoredAwaitingPlay;
+    private static volatile long restorePauseUntilElapsed;
+    private static volatile boolean queueEnqueueInFlight;
+    @Nullable private static volatile String queueEnqueuedVideoId;
     private static boolean initialized;
     private static boolean checkingStartup;
     private static boolean restoring;
@@ -244,12 +252,42 @@ public final class MusicPlaybackSessionPatch {
     }
 
     public static void onPlaybackState(@Nullable PlaybackState state) {
+        onPlaybackState(null, state);
+    }
+
+    public static void onPlaybackState(@Nullable MediaSession session, @Nullable PlaybackState state) {
+        if (session != null) {
+            mediaSession = new WeakReference<>(session);
+        }
         if (!enabled() || state == null) return;
         int s = state.getState();
+        lastPlaybackState = s;
+        long now = SystemClock.elapsedRealtime();
+        String expected = restoredVideoId;
+        if (restorePauseUntilElapsed > now && expected != null && expected.equals(VideoInformation.getVideoId())) {
+            if (s == PlaybackState.STATE_PLAYING || s == PlaybackState.STATE_BUFFERING) {
+                pauseActiveSession(session != null ? session : mediaSession.get());
+                return;
+            }
+            if (s == PlaybackState.STATE_PAUSED && !restoring) {
+                restorePauseUntilElapsed = 0L;
+            }
+        } else if (s == PlaybackState.STATE_PLAYING) {
+            restoredAwaitingPlay = false;
+        }
         if (s == PlaybackState.STATE_PAUSED || s == PlaybackState.STATE_STOPPED
                 || s == PlaybackState.STATE_SKIPPING_TO_NEXT || s == PlaybackState.STATE_SKIPPING_TO_PREVIOUS) {
             Utils.runOnMainThreadNowOrLater(() -> save(true));
         }
+    }
+
+    private static void pauseActiveSession(@Nullable MediaSession session) {
+        if (session == null) return;
+        Utils.runOnMainThreadNowOrLater(() -> {
+            try {
+                session.getController().getTransportControls().pause();
+            } catch (Throwable ignored) {}
+        });
     }
 
     @Nullable
@@ -378,6 +416,14 @@ public final class MusicPlaybackSessionPatch {
             if (!BaseVideoInformation.isVideoId(videoId) || position < 0L) return;
             long now = SystemClock.elapsedRealtime();
             boolean videoChanged = saved == null || !videoId.equals(saved.videoId());
+            if (videoChanged) {
+                restoredAwaitingPlay = false;
+            }
+            // Don't bump updatedMs or overwrite the server while a restored session is still paused and untouched.
+            if (restoredAwaitingPlay && videoId.equals(restoredVideoId)
+                    && lastPlaybackState != PlaybackState.STATE_PLAYING) {
+                return;
+            }
             if (!flush && !videoChanged && now - lastSaveElapsed < SAVE_INTERVAL_MS) return;
             String account = currentAccount();
             if (account == null) return;
@@ -447,16 +493,27 @@ public final class MusicPlaybackSessionPatch {
         });
     }
 
+    static boolean canReplaceOnResume(int playbackState) {
+        return playbackState != PlaybackState.STATE_PLAYING;
+    }
+
+    static boolean shouldApplyRemoteOverNative(String activeVideoId, SessionSnapshot snapshot, int playbackState) {
+        if (playbackState == PlaybackState.STATE_PLAYING) return false;
+        if (activeVideoId.isEmpty()) return true;
+        return !activeVideoId.equals(snapshot.videoId())
+                && snapshot.sourceDevice() != null && !snapshot.sourceDevice().isEmpty();
+    }
+
     private static void checkCrossDeviceOnResume(Activity activity) {
         if (!syncEnabled() || activity != owner.get() || !ActivityUtils.isActive(activity)
-                || !activity.hasWindowFocus() || checkingStartup || restoring) return;
-        if (!VideoInformation.getVideoId().isEmpty()) return;
+                || !activity.hasWindowFocus() || checkingStartup || restoring
+                || !canReplaceOnResume(lastPlaybackState)) return;
         String account = currentAccount();
         if (account == null) return;
         ArchiveSessionSync.pullAsync(APP_ID, account, remote -> {
             if (remote == null || remote.dismissed() || !syncEnabled() || activity != owner.get()
                     || !ActivityUtils.isActive(activity) || !activity.hasWindowFocus()
-                    || checkingStartup || restoring || !VideoInformation.getVideoId().isEmpty()) return;
+                    || checkingStartup || restoring || !canReplaceOnResume(lastPlaybackState)) return;
             String localId = ArchiveSessionSync.localDeviceId();
             if (!localId.isEmpty() && localId.equals(remote.deviceId())) return;
             long localTs = saved != null && account.equals(saved.account()) ? saved.updatedMs() : 0L;
@@ -480,20 +537,7 @@ public final class MusicPlaybackSessionPatch {
                 cancelStartup();
                 return;
             }
-            String activeVid = VideoInformation.getVideoId();
-            if (!activeVid.isEmpty()) {
-                // Player already active (e.g. YTM natively resumed the same track).
-                // If it matches our saved track and Mix queue preservation is on, still restore missing queue order.
-                SessionSnapshot curSaved = saved;
-                if (curSaved != null && activeVid.equals(curSaved.videoId())
-                        && Settings.MUSIC_RESTORE_SESSION_PRESERVE_QUEUE.get()
-                        && curSaved.queue() != null && !curSaved.queue().upcomingAfterSelected().isEmpty()) {
-                    checkingStartup = false;
-                    restoring = true;
-                    long deadline = SystemClock.elapsedRealtime() + 6_000L;
-                    Utils.runOnMainThreadDelayed(() -> finishRestoreSeekAndQueue(curSaved, deadline, true, false), 500L);
-                    return;
-                }
+            if (lastPlaybackState == PlaybackState.STATE_PLAYING) {
                 cancelStartup();
                 return;
             }
@@ -520,6 +564,26 @@ public final class MusicPlaybackSessionPatch {
                 cancelStartup();
                 return;
             }
+            String activeVid = VideoInformation.getVideoId();
+            if (!activeVid.isEmpty() && activeVid.equals(snapshot.videoId())) {
+                // YTM natively resumed the same track (paused). Still restore its saved Mix queue if missing.
+                if (Settings.MUSIC_RESTORE_SESSION_PRESERVE_QUEUE.get()
+                        && snapshot.queue() != null && !snapshot.queue().upcomingAfterSelected().isEmpty()) {
+                    checkingStartup = false;
+                    restoring = true;
+                    restoredVideoId = snapshot.videoId();
+                    restoredAwaitingPlay = true;
+                    long deadline = SystemClock.elapsedRealtime() + 8_000L;
+                    Utils.runOnMainThreadDelayed(() -> finishRestoreSeekAndQueue(snapshot, deadline, true, false, true), 500L);
+                    return;
+                }
+                cancelStartup();
+                return;
+            }
+            if (!shouldApplyRemoteOverNative(activeVid, snapshot, lastPlaybackState)) {
+                cancelStartup();
+                return;
+            }
             JamPlayback.Router router = JamPlayback.currentRouter();
             if (router == null && now - startupStarted < ROUTER_WAIT_MS) {
                 Utils.runOnMainThreadDelayed(() -> restoreIfReady(activity), STARTUP_POLL_MS);
@@ -535,6 +599,11 @@ public final class MusicPlaybackSessionPatch {
 
     private static void applyRestore(Activity activity, SessionSnapshot snapshot) {
         restoring = true;
+        restoredVideoId = snapshot.videoId();
+        restoredAwaitingPlay = true;
+        queueEnqueueInFlight = false;
+        queueEnqueuedVideoId = null;
+        restorePauseUntilElapsed = SystemClock.elapsedRealtime() + 8_000L;
         boolean launched = false;
         try {
             JamPlayback.Router router = JamPlayback.currentRouter();
@@ -554,21 +623,23 @@ public final class MusicPlaybackSessionPatch {
         }
         if (!launched) {
             restoring = false;
+            restorePauseUntilElapsed = 0L;
             return;
         }
         String label = snapshot.sourceDevice() != null && !snapshot.sourceDevice().isEmpty()
                 ? str("morphe_music_restore_session_from", snapshot.sourceDevice())
                 : str("morphe_music_restore_session_done");
         Utils.showToastShort(label);
-        long deadline = SystemClock.elapsedRealtime() + 8_000L;
-        Utils.runOnMainThreadDelayed(() -> finishRestoreSeekAndQueue(snapshot, deadline, false, false), 400L);
+        long deadline = SystemClock.elapsedRealtime() + 10_000L;
+        Utils.runOnMainThreadDelayed(() -> finishRestoreSeekAndQueue(snapshot, deadline, false, false, false), 350L);
     }
 
     private static void finishRestoreSeekAndQueue(SessionSnapshot snapshot, long deadline,
-                                                  boolean sought, boolean queued) {
+                                                  boolean sought, boolean queued, boolean paused) {
         try {
             if (SystemClock.elapsedRealtime() >= deadline) {
                 restoring = false;
+                restorePauseUntilElapsed = 0L;
                 return;
             }
             boolean match = snapshot.videoId().equals(VideoInformation.getVideoId());
@@ -576,43 +647,66 @@ public final class MusicPlaybackSessionPatch {
             if (!doneSeek && match && VideoInformation.getVideoLength() > 0L && VideoInformation.getVideoTime() >= 0L) {
                 doneSeek = VideoInformation.seekTo(snapshot.positionMs());
             }
+            boolean donePause = paused;
+            if (!donePause && match) {
+                int st = lastPlaybackState;
+                if (st == PlaybackState.STATE_PAUSED) {
+                    if (doneSeek) donePause = true;
+                } else if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) {
+                    pauseActiveSession(mediaSession.get());
+                }
+            }
             boolean wantQueue = Settings.MUSIC_RESTORE_SESSION_PRESERVE_QUEUE.get()
                     && snapshot.queue() != null && !snapshot.queue().upcomingAfterSelected().isEmpty();
-            boolean doneQueue = queued || !wantQueue;
-            if (!doneQueue && match) {
+            boolean doneQueue = queued || !wantQueue || snapshot.videoId().equals(queueEnqueuedVideoId);
+            if (!doneQueue && match && !queueEnqueueInFlight) {
                 YouTubeMusicBridge.QueueAccess access = YouTubeMusicBridge.currentQueueAccess();
                 if (access != null) {
                     Executor exec = access.patch_jamExecutor();
                     if (exec != null) {
                         List<String> upcoming = snapshot.queue().upcomingAfterSelected();
-                        doneQueue = true;
+                        queueEnqueueInFlight = true;
                         exec.execute(() -> {
                             try {
-                                // Skip if Lane 0 already has upcoming tracks matching the saved head (avoid duplicates).
                                 Object[] existingMain = access.patch_jamItems();
                                 int curIdx = access.patch_jamCurrent();
-                                if (existingMain != null && curIdx >= 0 && curIdx + 1 < existingMain.length) {
-                                    String nextExisting = access.patch_jamVideoId(existingMain[curIdx + 1]);
-                                    if (upcoming.get(0).equals(nextExisting)) return;
+                                if (existingMain == null || curIdx < 0 || curIdx >= existingMain.length
+                                        || !snapshot.videoId().equals(access.patch_jamVideoId(existingMain[curIdx]))) {
+                                    return;
                                 }
-                            } catch (Throwable ignored) {}
-                            for (String nextId : upcoming) {
-                                try {
-                                    access.patch_jamEnqueue(QueueCommand.encode(nextId, false));
-                                } catch (Throwable ignored) {}
+                                // Skip if Lane 0 already has upcoming tracks matching the saved head (avoid duplicates).
+                                if (curIdx + 1 < existingMain.length) {
+                                    String nextExisting = access.patch_jamVideoId(existingMain[curIdx + 1]);
+                                    if (upcoming.get(0).equals(nextExisting)) {
+                                        queueEnqueuedVideoId = snapshot.videoId();
+                                        return;
+                                    }
+                                }
+                                for (String nextId : upcoming) {
+                                    try {
+                                        access.patch_jamEnqueue(QueueCommand.encode(nextId, false));
+                                    } catch (Throwable ignored) {}
+                                }
+                                queueEnqueuedVideoId = snapshot.videoId();
+                            } catch (Throwable ignored) {
+                            } finally {
+                                queueEnqueueInFlight = false;
                             }
                         });
                     }
                 }
             }
-            if (doneSeek && doneQueue) {
+            if (doneSeek && doneQueue && donePause) {
                 restoring = false;
+                // Keep a brief guard against post-seek auto-resume, then let manual Play taps work immediately.
+                restorePauseUntilElapsed = Math.min(restorePauseUntilElapsed, SystemClock.elapsedRealtime() + 500L);
                 return;
             }
-            boolean fSeek = doneSeek, fQueue = doneQueue;
-            Utils.runOnMainThreadDelayed(() -> finishRestoreSeekAndQueue(snapshot, deadline, fSeek, fQueue), 350L);
+            boolean fSeek = doneSeek, fQueue = doneQueue, fPause = donePause;
+            Utils.runOnMainThreadDelayed(() -> finishRestoreSeekAndQueue(snapshot, deadline, fSeek, fQueue, fPause), 350L);
         } catch (Throwable ignored) {
             restoring = false;
+            restorePauseUntilElapsed = 0L;
         }
     }
 

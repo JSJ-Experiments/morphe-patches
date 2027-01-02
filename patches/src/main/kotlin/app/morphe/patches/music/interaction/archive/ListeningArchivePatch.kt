@@ -13,7 +13,7 @@ import app.morphe.patches.music.video.information.musicVideoInformationPatch
 import app.morphe.patches.music.video.information.musicVideoTimeHook
 import app.morphe.patches.shared.interaction.archive.listeningArchivePatch
 import app.morphe.patches.shared.misc.mediasession.addSetMetadataHook
-import app.morphe.patches.shared.misc.mediasession.addSetPlaybackStateHook
+import app.morphe.patches.shared.misc.mediasession.addSetPlaybackStateWithSessionHook
 import app.morphe.patches.shared.misc.mediasession.mediaSessionHookPatch
 import app.morphe.patches.shared.misc.request.hookMediaRequest
 import app.morphe.patches.shared.misc.request.hookMediaResponseChunk
@@ -46,7 +46,7 @@ private val archiveHooks = patch {
             0, "invoke-static/range { p1 .. p1 }, Lapp/morphe/extension/shared/archive/ListeningArchive;->focusChanged(I)V"
         )
         addSetMetadataHook("${HOOK}->onMetadata(Landroid/media/MediaMetadata;)V")
-        addSetPlaybackStateHook("${HOOK}->onPlaybackState(Landroid/media/session/PlaybackState;)V")
+        addSetPlaybackStateWithSessionHook("${HOOK}->onPlaybackState(Landroid/media/session/MediaSession;Landroid/media/session/PlaybackState;)V")
         hookMediaRequest("${STREAM_CAPTURE}->onMediaRequest")
         hookMediaResponseChunk("${STREAM_CAPTURE}->onMediaResponseChunk")
 

@@ -172,8 +172,8 @@ public record PlaybackSessionSnapshot(String account, String videoId, long posit
                 videoIds.add(ids.getString(index));
             }
             queue = new Queue(videoIds, savedQueue.getInt("selected"),
-                    savedQueue.has("repeat") ? savedQueue.getInt("repeat") : null,
-                    savedQueue.has("playlistIndex") ? savedQueue.getInt("playlistIndex") : null);
+                    savedQueue.has("repeat") && !savedQueue.isNull("repeat") ? savedQueue.getInt("repeat") : null,
+                    savedQueue.has("playlistIndex") && !savedQueue.isNull("playlistIndex") ? savedQueue.getInt("playlistIndex") : null);
         }
         String src = data.optString("sourceDevice", "");
         return new PlaybackSessionSnapshot(data.getString("account"), data.getString("video"),

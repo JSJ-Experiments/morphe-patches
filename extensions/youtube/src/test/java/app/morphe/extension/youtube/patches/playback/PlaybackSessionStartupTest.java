@@ -41,6 +41,7 @@ import app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Panel;
 import app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Video;
 import app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.WatchEndpoint;
 import app.morphe.extension.youtube.shared.PlayerType;
+import app.morphe.extension.youtube.shared.VideoState;
 
 public class PlaybackSessionStartupTest {
     @Test
@@ -234,6 +235,30 @@ public class PlaybackSessionStartupTest {
                 PlayerType.INLINE_MINIMAL, false, currentWindow, currentWindow));
         assertEquals(PlaybackSessionPatch.StartupPlayer.OPEN, PlaybackSessionPatch.startupPlayer(
                 PlayerType.HIDDEN, true, null, currentWindow));
+    }
+
+    @Test
+    public void crossDeviceResumeReplacesPausedMiniplayerButNotActivePlayback() throws Exception {
+        assertTrue(PlaybackSessionPatch.canReplacePlayerOnResume(
+                PlaybackSessionPatch.StartupPlayer.AVAILABLE, PlayerType.NONE, false, false, null));
+        assertTrue(PlaybackSessionPatch.canReplacePlayerOnResume(
+                PlaybackSessionPatch.StartupPlayer.OPEN, PlayerType.WATCH_WHILE_MINIMIZED, false, true, VideoState.PAUSED));
+        assertTrue(PlaybackSessionPatch.canReplacePlayerOnResume(
+                PlaybackSessionPatch.StartupPlayer.OPEN, PlayerType.WATCH_WHILE_MINIMIZED, false, false, VideoState.PAUSED));
+        assertFalse(PlaybackSessionPatch.canReplacePlayerOnResume(
+                PlaybackSessionPatch.StartupPlayer.OPEN, PlayerType.WATCH_WHILE_MINIMIZED, false, false, VideoState.PLAYING));
+        assertFalse(PlaybackSessionPatch.canReplacePlayerOnResume(
+                PlaybackSessionPatch.StartupPlayer.OPEN, PlayerType.WATCH_WHILE_MAXIMIZED, false, false, VideoState.PAUSED));
+        assertFalse(PlaybackSessionPatch.canReplacePlayerOnResume(
+                PlaybackSessionPatch.StartupPlayer.OPEN, PlayerType.WATCH_WHILE_MINIMIZED, true, false, VideoState.PAUSED));
+
+        String jsonWithNullRepeat = "{\"version\":1,\"account\":\"acc\",\"video\":\"abcdefghijk\","
+                + "\"position\":1000,\"kind\":\"VIDEO\",\"playlist\":\"RDabcdefghijk\",\"keptQueue\":false,"
+                + "\"queue\":{\"videos\":[\"abcdefghijk\",\"lmnopqrstuv\"],\"selected\":0,\"repeat\":null,\"playlistIndex\":0}}";
+        var parsed = PlaybackSessionSnapshot.fromJson(jsonWithNullRepeat);
+        assertNotNull(parsed.queue());
+        assertNull(parsed.queue().nativeRepeatMode());
+        assertEquals(Integer.valueOf(0), parsed.queue().playlistIndex());
     }
 
     @Test

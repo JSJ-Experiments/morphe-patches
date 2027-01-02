@@ -73,6 +73,7 @@ public final class NativePlaylistQueuePatch {
     // Native navigation can be rejected (for example while signed out). A failed
     // click must not authorize a much later, unrelated open of the same video.
     private static final int NAVIGATION_TIMEOUT_MILLISECONDS = 10_000;
+    private static final int SESSION_RESTORE_TIMEOUT_MILLISECONDS = 30_000;
 
     private static final ByteTrieSearch CARD_COMPONENTS = new ByteTrieSearch(
             ByteTrieSearch.convertStringsToBytes("video_lockup_with_attachment.e"));
@@ -304,7 +305,7 @@ public final class NativePlaylistQueuePatch {
                             if (Settings.QUEUE_TYPE.key.equals(key) && !LocalQueuePatch.isEnabled()) {
                                 clearLocalQueuePlayback();
                             }
-                            if (!AddToQueuePatch.isNativeQueueEnabled()) {
+                            if (!isQueueEngineActive()) {
                                 releaseNativeQueue();
                             } else if (Settings.NATIVE_QUEUE_FETCH_ON_SCROLL.key.equals(key)) {
                                 if (playlistRequestToken instanceof PlaylistWindow) {
@@ -332,6 +333,13 @@ public final class NativePlaylistQueuePatch {
     // Keep this intent separate from an attached, usable native queue.
     private static QueueStart pendingQueueStart;
     private static int pendingQueueStartInlinePlaybackBlockId;
+    private static boolean restoredSessionQueue;
+
+    /** Active when the user selected Native queue OR a preserved Continue Watching Mix/playlist queue is running. */
+    private static boolean isQueueEngineActive() {
+        return AddToQueuePatch.isNativeQueueEnabled()
+                || (isPatchIncluded() && restoredSessionQueue && (queue != null || pendingQueueStart != null));
+    }
     private static final class ClosedPlayback {
         final long positionMilliseconds;
         @Nullable PlaylistController feedbackOwner;
@@ -1231,7 +1239,7 @@ public final class NativePlaylistQueuePatch {
      * @return If the playback queue plays this queue, which keeps the playlist ID of a converted playlist.
      */
     public static boolean isQueuePlaying() {
-        if (!AddToQueuePatch.isNativeQueueEnabled() || queue == null) {
+        if (!isQueueEngineActive() || queue == null) {
             return false;
         }
         NativePlayback playback = nativePlaybackRef.get();
@@ -1390,7 +1398,7 @@ public final class NativePlaylistQueuePatch {
             app.morphe.extension.shared.archive.ArchiveResponse.nativePlaylistPanel(
                     controller.patch_getVideoId(), controller.patch_getPlaylistId(), controller.patch_getPanel());
         }
-        if (!AddToQueuePatch.isNativeQueueEnabled()) {
+        if (!isQueueEngineActive()) {
             releaseNativeQueue();
             if (queue == null) {
                 controllerRef = new WeakReference<>(controller);
@@ -1477,6 +1485,7 @@ public final class NativePlaylistQueuePatch {
             cancelPlaylistAddition();
             cancelPlaylistRequest();
             queue = null;
+            restoredSessionQueue = false;
             pendingUndo = null;
             shortsSession.reset();
             shortsControllerRef.clear();
@@ -1532,7 +1541,7 @@ public final class NativePlaylistQueuePatch {
     }
 
     private static void updatePlaybackContext() {
-        if (!AddToQueuePatch.isNativeQueueEnabled()) {
+        if (!isQueueEngineActive()) {
             releaseNativeQueue();
             return;
         }
@@ -1746,7 +1755,7 @@ public final class NativePlaylistQueuePatch {
     }
 
     private static void attachNativeQueueResponse(NativePlayback playback) {
-        if (!AddToQueuePatch.isNativeQueueEnabled()) {
+        if (!isQueueEngineActive()) {
             releaseNativeQueue();
             return;
         }
@@ -1800,7 +1809,7 @@ public final class NativePlaylistQueuePatch {
     public static void onNativeQueueSelection() {
         Utils.runOnMainThread(() -> {
             try {
-                if (!AddToQueuePatch.isNativeQueueEnabled()) {
+                if (!isQueueEngineActive()) {
                     releaseNativeQueue();
                     return;
                 }
@@ -1900,7 +1909,7 @@ public final class NativePlaylistQueuePatch {
      */
     public static void onPlaylistTitleBound(PlaylistTitle header) {
         // Without the native queue, only a previously widened title needs restoring.
-        if (!AddToQueuePatch.isNativeQueueEnabled() && originalTitleWidths.isEmpty()) {
+        if (!isQueueEngineActive() && originalTitleWidths.isEmpty()) {
             return;
         }
         // Native bind can run inside publish, before ownership and row markers are
@@ -2197,7 +2206,7 @@ public final class NativePlaylistQueuePatch {
     }
 
     private static boolean ownsNativePlayback(ServiceNavigator service) {
-        if (!AddToQueuePatch.isNativeQueueEnabled() || queue == null || service == null
+        if (!isQueueEngineActive() || queue == null || service == null
                 || ShortsPlayerState.isOpen()) {
             return false;
         }
@@ -2497,7 +2506,7 @@ public final class NativePlaylistQueuePatch {
     @Nullable
     public static Runnable prepareVideoReload(String videoId) {
         try {
-            if (!AddToQueuePatch.isNativeQueueEnabled()) {
+            if (!isQueueEngineActive()) {
                 return null;
             }
             // Reload's dismissal/open is delayed. Cancel older capabilities now,
@@ -2620,7 +2629,7 @@ public final class NativePlaylistQueuePatch {
         if (undo == null || undo.closedPlayback() == null || queue != null) {
             return;
         }
-        if (!AddToQueuePatch.isNativeQueueEnabled() || ShortsPlayerState.isOpen()) {
+        if (!isQueueEngineActive() || ShortsPlayerState.isOpen()) {
             pendingUndo = null;
             return;
         }
@@ -2755,7 +2764,7 @@ public final class NativePlaylistQueuePatch {
             }
             Object row = context.get(ENDPOINT_TAG_KEY);
             if (row instanceof FlyoutUtils.FlyoutMenuVideoIdInterface
-                    && (AddToQueuePatch.isNativeQueueEnabled() || (row instanceof QueueRow owned && owned.patch_isQueueOwned()))) {
+                    && (isQueueEngineActive() || (row instanceof QueueRow owned && owned.patch_isQueueOwned()))) {
                 FlyoutUtils.extractFlyoutIdFromMap(context);
             }
         } catch (Exception ex) {
@@ -2866,7 +2875,7 @@ public final class NativePlaylistQueuePatch {
         if (!videoId.equals(VideoInformation.getVideoId())) {
             return;
         }
-        if (!AddToQueuePatch.isNativeQueueEnabled()) {
+        if (!isQueueEngineActive()) {
             releaseNativeQueue();
             return;
         }
@@ -3061,7 +3070,8 @@ public final class NativePlaylistQueuePatch {
     public static boolean prepareSessionQueue(PlaybackSessionSnapshot.Queue saved, long positionMilliseconds,
                                               boolean allowCapturedPlaylistQueue) {
         if ((saved.nativeRepeatMode() == null && !allowCapturedPlaylistQueue) || !isPatchIncluded()
-                || !AddToQueuePatch.isNativeQueueEnabled() || ShortsPlayerState.isOpen()) {
+                || (!allowCapturedPlaylistQueue && !AddToQueuePatch.isNativeQueueEnabled())
+                || ShortsPlayerState.isOpen()) {
             return false;
         }
         // The session is opened only if the new activity has no open player. If the task was swiped away while the
@@ -3072,6 +3082,7 @@ public final class NativePlaylistQueuePatch {
         }
         int repeatMode = saved.nativeRepeatMode() == null ? 0 : saved.nativeRepeatMode();
         var candidate = PlaylistQueue.fromSavedVideoIds(saved.videoIds(), saved.selectedIndex(), repeatMode);
+        restoredSessionQueue = allowCapturedPlaylistQueue;
         expectQueueStart(new QueueStart(candidate, VideoInformation.getVideoId(), positionMilliseconds));
         return true;
     }
@@ -3091,7 +3102,7 @@ public final class NativePlaylistQueuePatch {
     @Nullable
     private static PlaylistController readyController() {
         PlaylistController controller = controllerRef.get();
-        if (!AddToQueuePatch.isNativeQueueEnabled() || isQueueSuspended() || controller == null
+        if (!isQueueEngineActive() || isQueueSuspended() || controller == null
                 || !controller.patch_isAttached() || hasPlaylist(controller)
                 || queue == null && hasForeignPlaybackPlaylist()
                 || PlayerType.getCurrent().isNoneOrHidden()
@@ -3244,25 +3255,32 @@ public final class NativePlaylistQueuePatch {
         int blockId = pendingQueueStartInlinePlaybackBlockId;
         pendingQueueStart = null;
         pendingQueueStartInlinePlaybackBlockId = 0;
+        if (queue == null) {
+            restoredSessionQueue = false;
+        }
         if (blockId != 0) {
             LoadVideoPatch.releaseInlinePlaybackBlock(blockId);
         }
     }
 
     private static void expectQueueStart(QueueStart start) {
+        boolean keepSessionFlag = restoredSessionQueue;
         cancelPlaylistAddition();
         cancelPlaylistRequest();
         clearPendingQueueStart();
+        restoredSessionQueue = keepSessionFlag;
         pendingReload = null;
         pendingUndo = null;
         pendingQueueStart = start;
+        int timeoutMs = start.restoresClosedPlayer()
+                ? SESSION_RESTORE_TIMEOUT_MILLISECONDS : NAVIGATION_TIMEOUT_MILLISECONDS;
         Utils.runOnMainThreadDelayed(() -> {
             if (pendingQueueStart != start) {
                 return;
             }
             clearPendingQueueStart();
             OpenVideosFullscreenHookPatch.keepVideoMinimized(null);
-        }, NAVIGATION_TIMEOUT_MILLISECONDS);
+        }, timeoutMs);
 
         // Fresh starts and Undo both open from the feed, whose preview can otherwise
         // replace the requested video's playback before the queue attaches.
@@ -3285,7 +3303,7 @@ public final class NativePlaylistQueuePatch {
 
     /** Commit a first-item queue only after native playback accepts the requested video. */
     private static void tryStartQueue() {
-        if (!AddToQueuePatch.isNativeQueueEnabled()) {
+        if (!isQueueEngineActive()) {
             releaseNativeQueue();
             return;
         }
@@ -3582,7 +3600,7 @@ public final class NativePlaylistQueuePatch {
      * Native watch dispatch reads this flag before constructing the playback descriptor.
      */
     public static Map<?, ?> prepareQueueStartContext(MessageLite endpoint, Map<?, ?> context) {
-        if (endpoint == null || !AddToQueuePatch.isNativeQueueEnabled()) {
+        if (endpoint == null || !isQueueEngineActive()) {
             return context;
         }
         QueueStart start = pendingQueueStart;
@@ -3787,6 +3805,7 @@ public final class NativePlaylistQueuePatch {
         Object restoreModel = originalModel;
         Object navigator = controller == null ? null : controller.patch_getNavigator();
         queue = null;
+        restoredSessionQueue = false;
         nativePlaybackRef.clear();
         shortsSession.reset();
         shortsControllerRef.clear();
@@ -3815,7 +3834,7 @@ public final class NativePlaylistQueuePatch {
 
         // Model/backend ownership survives a hidden watch screen. YouTube's native
         // quick-actions controller, rather than this binding, decides visibility.
-        return AddToQueuePatch.isNativeQueueEnabled() && queue != null && publishedModel != null && controller != null
+        return isQueueEngineActive() && queue != null && publishedModel != null && controller != null
                 && controller.patch_getModel() == publishedModel
                 && playback != null && playback.patch_isLocalQueue();
     }

@@ -58,6 +58,7 @@ import app.morphe.extension.youtube.patches.queue.NativePlaylistQueuePatch;
 import app.morphe.extension.youtube.settings.Settings;
 import app.morphe.extension.youtube.shared.PlayerType;
 import app.morphe.extension.youtube.shared.ShortsPlayerState;
+import app.morphe.extension.youtube.shared.VideoState;
 
 /** Saves and restores a single active player, independently of watch history. */
 @SuppressWarnings("unused")
@@ -147,7 +148,7 @@ public final class PlaybackSessionPatch {
             if (checkingStartup && startupDeadline == 0) {
                 startupDeadline = SystemClock.elapsedRealtime() + STARTUP_TIMEOUT_MS;
                 Utils.runOnMainThread(() -> restoreIfReady(activity));
-            } else if (!checkingStartup && restoring == null && restoredWatch == null && syncEnabled()) {
+            } else if (!checkingStartup && restoring == null && syncEnabled()) {
                 long now = SystemClock.elapsedRealtime();
                 if (now - lastResumePullTime >= RESUME_PULL_COOLDOWN_MS) {
                     lastResumePullTime = now;
@@ -400,25 +401,39 @@ public final class PlaybackSessionPatch {
         });
     }
 
-    private static void checkCrossDeviceOnResume(Activity activity) {
-        if (!syncEnabled() || activity != owner.get() || !ActivityUtils.isActive(activity)
-                || !activity.hasWindowFocus() || checkingStartup || restoring != null || restoredWatch != null) {
-            return;
-        }
-        String account = currentAccount();
-        if (account == null) return;
+    static boolean canReplacePlayerOnResume(StartupPlayer player, PlayerType type, boolean shortsOpen,
+                                            boolean awaitingRestoredPlay, @Nullable VideoState videoState) {
+        if (shortsOpen) return false;
+        if (player == StartupPlayer.AVAILABLE) return true;
+        return player == StartupPlayer.OPEN
+                && type == PlayerType.WATCH_WHILE_MINIMIZED
+                && (awaitingRestoredPlay || videoState != VideoState.PLAYING);
+    }
+
+    private static boolean canReplaceOnResume(Activity activity) {
         View watch = watchPlayerView.get();
         View decor = activity.getWindow().peekDecorView();
         IBinder watchWindow = watch == null || watch.getWindowVisibility() != View.VISIBLE
                 ? null : watch.getWindowToken();
-        if (startupPlayer(PlayerType.getCurrent(), ShortsPlayerState.isOpen(), watchWindow,
-                decor == null ? null : decor.getWindowToken()) != StartupPlayer.AVAILABLE) {
+        PlayerType type = PlayerType.getCurrent();
+        boolean shortsOpen = ShortsPlayerState.isOpen();
+        StartupPlayer player = startupPlayer(type, shortsOpen, watchWindow,
+                decor == null ? null : decor.getWindowToken());
+        return canReplacePlayerOnResume(player, type, shortsOpen,
+                restoredWatchAwaitingPlayback(), VideoState.getCurrent());
+    }
+
+    private static void checkCrossDeviceOnResume(Activity activity) {
+        if (!syncEnabled() || activity != owner.get() || !ActivityUtils.isActive(activity)
+                || !activity.hasWindowFocus() || checkingStartup || restoring != null) {
             return;
         }
+        String account = currentAccount();
+        if (account == null || !canReplaceOnResume(activity)) return;
         ArchiveSessionSync.pullAsync("youtube", account, remote -> {
             if (remote == null || remote.dismissed() || !syncEnabled() || activity != owner.get()
                     || !ActivityUtils.isActive(activity) || !activity.hasWindowFocus()
-                    || checkingStartup || restoring != null || restoredWatch != null) {
+                    || checkingStartup || restoring != null || !canReplaceOnResume(activity)) {
                 return;
             }
             String localId = ArchiveSessionSync.localDeviceId();
@@ -427,12 +442,13 @@ public final class PlaybackSessionPatch {
             if (remote.updatedMs() <= localTs) return;
             var merged = snapshotFromRemote(account, remote);
             if (merged == null || !canRestore(merged)) return;
+            CommandRouter router = CommandRouterPatch.getCommandRouter(activity);
+            if (router == null && !usesShortsPlayer(merged)) return;
+            clearRestoredWatch();
             update(merged);
-            checkingStartup = true;
-            remotePullStarted = true;
-            remotePullDone = true;
+            restoring = new RestoreRequest(merged);
             startupDeadline = SystemClock.elapsedRealtime() + STARTUP_TIMEOUT_MS;
-            restoreIfReady(activity);
+            start(activity, router, restoring);
         });
     }
 
@@ -501,6 +517,14 @@ public final class PlaybackSessionPatch {
             if (captionSource != null && videoId.equals(captionSource.patch_sessionCaptionVideoId())
                     && (restoringCaptions == null || !videoId.equals(restoringCaptions.videoId()))) {
                 captionsEnabled = captionSource.patch_sessionCaptionsEnabled();
+            }
+            // Don't bump updatedMs or overwrite the server while a restored session is still paused and untouched.
+            var activeRestored = restoredWatch;
+            boolean awaitingRestoredPlay = activeRestored != null
+                    && !activeRestored.startedPlaying
+                    && videoId.equals(activeRestored.videoId);
+            if (awaitingRestoredPlay && sameSavedVideo) {
+                return;
             }
             var nextSnapshot = new PlaybackSessionSnapshot(account, videoId, position, kind,
                     usesKeptQueue ? "" : playlistId, usesKeptQueue, queue, captionsEnabled,
