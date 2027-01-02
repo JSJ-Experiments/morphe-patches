@@ -58,6 +58,10 @@ public class ArchiveTextTest {
         assertEquals(java.util.List.of(english,nativeTrack,auto),ordered);
         assertEquals(java.util.List.of(nativeTrack,auto,english),
                 TextArchive.prioritize(java.util.List.of(nativeTrack),ordered,""));
+        var autoBn=new ArchiveText.Track("a.bn","bn",true,URL,false);
+        var autoEn=new ArchiveText.Track("a.en","en",true,URL,false);
+        assertEquals(java.util.List.of(autoEn,autoBn,english),
+                TextArchive.prioritize(java.util.List.of(),java.util.List.of(english,autoBn,autoEn),""));
     }
 
     @Test public void protoPlayerDropsLocatorsAndCredentials() throws Exception {

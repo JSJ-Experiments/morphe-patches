@@ -152,11 +152,15 @@ final class ArchiveText {
         } catch (RuntimeException ignored) { return null; }
     }
 
+    private static boolean english(String lang) {
+        return "en".equals(lang) || lang.startsWith("en-");
+    }
+
     static int rank(Track t,String manual) {
         if (!manual.isEmpty() && manual.equals(t.id)) return 0;
         if (t.selected) return 1;
-        if (t.automatic) return 2;
-        return t.language.equals("en") || t.language.startsWith("en-")?3:4;
+        if (t.automatic) return english(t.language)?2:3;
+        return english(t.language)?4:5;
     }
 
     static List<Track> tracks(JSONObject player,String video,String manual) {
