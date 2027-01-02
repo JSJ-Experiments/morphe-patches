@@ -212,8 +212,9 @@ final class ArchiveStore {
         try {
             db.execSQL("INSERT OR IGNORE INTO media(id) VALUES(?)", new Object[]{r.video()});
             db.execSQL("UPDATE media SET title=coalesce(nullif(?,''),title)," +
-                    "artist=coalesce(nullif(?,''),artist),duration=coalesce(nullif(?,0),duration)," +
-                    "last_seen=? WHERE id=?", new Object[]{title, artist, duration, r.started(), r.video()});
+                    "artist=coalesce(nullif(?,''),artist)," +
+                    "duration=CASE WHEN ?>0 AND ?>coalesce(duration,0) THEN ? ELSE duration END," +
+                    "last_seen=? WHERE id=?", new Object[]{title, artist, duration, duration, duration, r.started(), r.video()});
             String play = processPrefix + r.play(), span = processPrefix + r.span();
             int offset = java.util.TimeZone.getDefault().getOffset(r.started()) / 60000;
             db.execSQL(TimelineSql.INSERT, new Object[]{span, play, r.revision(), play, offset,
@@ -630,9 +631,11 @@ final class ArchiveStore {
         }
     }
 
-    void artworkIfMissing(String id, byte[] image) {
-        if (image == null || image.length < 4 || hasArtwork(id) || !hasMedia(id)) return;
+    boolean artworkIfMissing(String id, byte[] image) {
+        if (hasArtwork(id)) return true;
+        if (image == null || image.length < 4 || !hasMedia(id)) return false;
         artwork(id, image);
+        return true;
     }
 
     void artwork(String id, byte[] image) {

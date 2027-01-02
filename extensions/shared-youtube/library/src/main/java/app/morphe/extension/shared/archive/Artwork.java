@@ -36,15 +36,15 @@ final class Artwork {
 
     // Tiny bounded RAM cache for thumbnails observed over Cronet or MediaMetadata just before playback starts.
     private static final Map<String, byte[]> passiveCache = Collections.synchronizedMap(
-            new LinkedHashMap<>(16, 0.75f, true) {
+            new LinkedHashMap<>(32, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, byte[]> eldest) {
-                    return size() > 16;
+                    return size() > 32;
                 }
             });
 
-    // Debounces repeated passive bitmap/Cronet conversions for the same video within a session.
-    private static final Set<String> capturedSession = Collections.synchronizedSet(
+    // Video IDs confirmed saved in SQLite art table this session.
+    private static final Set<String> savedSession = Collections.synchronizedSet(
             Collections.newSetFromMap(new LinkedHashMap<>(64, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
@@ -52,17 +52,27 @@ final class Artwork {
                 }
             }));
 
+    private static final Set<String> inFlightBitmaps = Collections.synchronizedSet(new java.util.HashSet<>());
+
     static boolean allowed(boolean chargingOnly, boolean charging, int battery, int minimum) {
         return charging || (!chargingOnly && battery >= Math.max(0, Math.min(100, minimum)));
     }
 
+    static void markSaved(String videoId) {
+        if (videoId != null) {
+            savedSession.add(videoId);
+            passiveCache.remove(videoId);
+        }
+    }
+
     static boolean hasCapturedRecently(String videoId) {
-        return videoId != null && capturedSession.contains(videoId);
+        return videoId != null && (savedSession.contains(videoId) || passiveCache.containsKey(videoId));
     }
 
     static void clearSessionCache() {
         passiveCache.clear();
-        capturedSession.clear();
+        savedSession.clear();
+        inFlightBitmaps.clear();
     }
 
     /** Extracts a safe 11-char video ID from a YouTube thumbnail URL path, or null if not a standard video thumbnail. */
@@ -114,7 +124,6 @@ final class Artwork {
                 || !AudioSegmentStore.isSafeVideoId(videoId) || raw == null || raw.length < 12) return;
         byte[] jpeg = decodeToJpeg(raw);
         if (!isValidJpeg(jpeg)) return;
-        capturedSession.add(videoId);
         passiveCache.put(videoId, jpeg);
         ListeningArchive.receivedPassive(guard.generation(), videoId, jpeg);
     }
@@ -123,27 +132,28 @@ final class Artwork {
     static void captureBitmap(long generation, String videoId, @Nullable Bitmap bitmap) {
         if (bitmap == null || bitmap.isRecycled() || !SharedYouTubeSettings.ARCHIVE_ART.get()
                 || !ListeningArchive.enabled() || !AudioSegmentStore.isSafeVideoId(videoId)) return;
-        if (capturedSession.contains(videoId)) return;
+        if (savedSession.contains(videoId) || !inFlightBitmaps.add(videoId)) return;
         Bitmap copy;
         try {
             copy = bitmap.copy(Bitmap.Config.ARGB_8888, false);
         } catch (RuntimeException ignored) {
+            inFlightBitmaps.remove(videoId);
             return;
         }
-        if (copy == null) return;
-        capturedSession.add(videoId);
+        if (copy == null) {
+            inFlightBitmaps.remove(videoId);
+            return;
+        }
         Utils.runOnBackgroundThread(() -> {
             try {
                 byte[] jpeg = encodeBitmapToJpeg(copy);
                 if (isValidJpeg(jpeg)) {
                     passiveCache.put(videoId, jpeg);
                     ListeningArchive.receivedPassive(generation, videoId, jpeg);
-                } else {
-                    capturedSession.remove(videoId);
                 }
             } catch (RuntimeException ignored) {
-                capturedSession.remove(videoId);
             } finally {
+                inFlightBitmaps.remove(videoId);
                 copy.recycle();
             }
         });

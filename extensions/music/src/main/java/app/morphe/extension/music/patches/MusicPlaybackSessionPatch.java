@@ -317,6 +317,16 @@ public final class MusicPlaybackSessionPatch {
                     QueueSnapshot captured = captureQueueFromAccess(access, expectedVideoId);
                     if (captured != null) {
                         latestQueue = captured;
+                        Utils.runOnMainThread(() -> {
+                            SessionSnapshot cur = saved;
+                            if (cur != null && expectedVideoId.equals(cur.videoId())
+                                    && !captured.equals(cur.queue()) && enabled()) {
+                                SessionSnapshot enriched = new SessionSnapshot(
+                                        cur.account(), cur.videoId(), cur.positionMs(),
+                                        captured, System.currentTimeMillis(), null);
+                                update(enriched);
+                            }
+                        });
                     }
                 } catch (Throwable ignored) {}
             });
@@ -470,8 +480,20 @@ public final class MusicPlaybackSessionPatch {
                 cancelStartup();
                 return;
             }
-            if (!VideoInformation.getVideoId().isEmpty()) {
-                // Player already active.
+            String activeVid = VideoInformation.getVideoId();
+            if (!activeVid.isEmpty()) {
+                // Player already active (e.g. YTM natively resumed the same track).
+                // If it matches our saved track and Mix queue preservation is on, still restore missing queue order.
+                SessionSnapshot curSaved = saved;
+                if (curSaved != null && activeVid.equals(curSaved.videoId())
+                        && Settings.MUSIC_RESTORE_SESSION_PRESERVE_QUEUE.get()
+                        && curSaved.queue() != null && !curSaved.queue().upcomingAfterSelected().isEmpty()) {
+                    checkingStartup = false;
+                    restoring = true;
+                    long deadline = SystemClock.elapsedRealtime() + 6_000L;
+                    Utils.runOnMainThreadDelayed(() -> finishRestoreSeekAndQueue(curSaved, deadline, true, false), 500L);
+                    return;
+                }
                 cancelStartup();
                 return;
             }
@@ -565,6 +587,15 @@ public final class MusicPlaybackSessionPatch {
                         List<String> upcoming = snapshot.queue().upcomingAfterSelected();
                         doneQueue = true;
                         exec.execute(() -> {
+                            try {
+                                // Skip if Lane 0 already has upcoming tracks matching the saved head (avoid duplicates).
+                                Object[] existingMain = access.patch_jamItems();
+                                int curIdx = access.patch_jamCurrent();
+                                if (existingMain != null && curIdx >= 0 && curIdx + 1 < existingMain.length) {
+                                    String nextExisting = access.patch_jamVideoId(existingMain[curIdx + 1]);
+                                    if (upcoming.get(0).equals(nextExisting)) return;
+                                }
+                            } catch (Throwable ignored) {}
                             for (String nextId : upcoming) {
                                 try {
                                     access.patch_jamEnqueue(QueueCommand.encode(nextId, false));

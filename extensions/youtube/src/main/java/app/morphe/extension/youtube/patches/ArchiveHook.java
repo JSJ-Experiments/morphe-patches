@@ -87,7 +87,9 @@ public final class ArchiveHook {
             String video=VideoInformation.getVideoId();
             ListeningArchive.tick(video, position, VideoInformation.getVideoLength(),
                     VideoInformation.getVideoTitle(), VideoInformation.getChannelName());
-            boolean isShort = VideoInformation.isShortsPlayerInFront() || VideoInformation.lastVideoIdIsShort();
+            boolean isShort = VideoInformation.isShortsPlayerInFront()
+                    || (VideoInformation.lastVideoIdIsShort() && video != null
+                    && video.equals(VideoInformation.getPlayerResponseVideoId()));
             if (video!=null) ListeningArchive.playerDetails(video,VideoInformation.getChannelId(),
                     VideoInformation.getPlaylistId(),VideoInformation.isLiveStream(),isShort);
         } catch (RuntimeException ex) {

@@ -673,7 +673,9 @@ public final class ListeningArchive {
 
     private static void persist(PlaybackRanges.Range range, String accountId) {
         String t = title, a = artist;
-        long d = duration, version = generation.get();
+        // Livestreams can transiently report a small DVR window (e.g. 12s) while playback is hours in.
+        long d = (duration > 0 && range.to() > duration + 5000L) ? 0L : duration;
+        long version = generation.get();
         execute(false, db -> {
             if (version != generation.get()) return;
             db.save(range, t, a, d, accountId);
@@ -682,7 +684,9 @@ public final class ListeningArchive {
             db.recordDailySampleIfNeeded(Utils.getContext(), StreamAudioCapture.getStore());
             if (SharedYouTubeSettings.ARCHIVE_ART.get()) {
                 byte[] passiveArt = Artwork.consumePassive(range.video());
-                if (passiveArt != null) db.artworkIfMissing(range.video(), passiveArt);
+                if (passiveArt != null && db.artworkIfMissing(range.video(), passiveArt)) {
+                    Artwork.markSaved(range.video());
+                }
                 Artwork.schedule(db, version);
             }
             TextArchive.drain(db, accountId, range.video());
@@ -693,8 +697,8 @@ public final class ListeningArchive {
     static synchronized void receivedPassive(long version, String id, byte[] jpeg) {
         if (version == generation.get() && enabled() && SharedYouTubeSettings.ARCHIVE_ART.get()) {
             execute(false, db -> {
-                if (version == generation.get() && enabled()) {
-                    db.artworkIfMissing(id, jpeg);
+                if (version == generation.get() && enabled() && db.artworkIfMissing(id, jpeg)) {
+                    Artwork.markSaved(id);
                 }
             });
         }
@@ -705,6 +709,7 @@ public final class ListeningArchive {
             execute(false, db -> {
                 if (version == generation.get() && enabled()) {
                     db.artwork(id, jpeg);
+                    Artwork.markSaved(id);
                 }
             });
         }
