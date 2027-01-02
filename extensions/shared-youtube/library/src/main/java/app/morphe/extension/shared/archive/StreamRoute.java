@@ -11,6 +11,8 @@ import java.net.Proxy;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -23,6 +25,14 @@ import app.morphe.extension.shared.utils.StreamUtils;
 final class StreamRoute {
     private static final AtomicBoolean busy = new AtomicBoolean();
     private static volatile long next;
+    private static final long CACHE_TTL_MS = 15_000L;
+
+    private record Cached(String json, long expiresAt, Object netReg, int netChanges) {}
+    private static final Map<String, Cached> cache = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, Cached> eldest) {
+            return size() > 16;
+        }
+    };
 
     static String endpoint(String value) {
         if (!value.matches("http://127[.]0[.]0[.]1:[1-9][0-9]{0,4}/?")) return null;
@@ -32,9 +42,23 @@ final class StreamRoute {
 
     // Called by the sampler worker. No queue of controller requests, even under stalled I/O.
     static void sample(String edge, BooleanSupplier valid, Consumer<JSONObject> publish) {
-        if (edge == null || SystemClock.elapsedRealtime() < next) return;
+        if (edge == null) return;
         String base = endpoint(SharedYouTubeSettings.ARCHIVE_PROXY_URL.get().trim());
-        if (base == null || !busy.compareAndSet(false, true)) return;
+        if (base == null) return;
+        long now = SystemClock.elapsedRealtime();
+        StreamNetwork.Snapshot snap = StreamNetwork.snapshot();
+        Object netReg = snap == null ? null : snap.registration();
+        int netChanges = snap == null ? 0 : snap.changes();
+        synchronized (cache) {
+            Cached hit = cache.get(edge);
+            if (hit != null && now < hit.expiresAt && hit.netReg == netReg && hit.netChanges == netChanges) {
+                try {
+                    if (valid.getAsBoolean()) publish.accept(new JSONObject(hit.json).put("cached_route", true));
+                } catch (JSONException ignored) {}
+                return;
+            }
+        }
+        if (now < next || !busy.compareAndSet(false, true)) return;
         try {
             Utils.runOnBackgroundThread(() -> {
                 try {
@@ -58,6 +82,10 @@ final class StreamRoute {
                         }
                     } catch (Exception ignored) { } // Partial controller data is still useful.
                     if (valid.getAsBoolean() && base.equals(endpoint(SharedYouTubeSettings.ARCHIVE_PROXY_URL.get().trim()))) {
+                        synchronized (cache) {
+                            cache.put(edge, new Cached(route.toString(),
+                                    SystemClock.elapsedRealtime() + CACHE_TTL_MS, netReg, netChanges));
+                        }
                         publish.accept(route);
                     }
                 } catch (Exception ignored) {
@@ -116,7 +144,14 @@ final class StreamRoute {
             String network = m.optString("network");
             if (!"tcp".equals(network) && !"udp".equals(network)) network = null;
             String ip = m.optString("destinationIP");
-            if (!ip.matches("[0-9a-fA-F:.]{2,45}")) ip = null;
+            if (!ip.matches("[0-9a-fA-F:.]{2,45}") || ip.startsWith("198.18.") || ip.startsWith("198.19.") || ip.startsWith("28.0.")) ip = null;
+            if (ip == null) {
+                String remote = m.optString("remoteDestination");
+                if (remote.matches("[0-9a-fA-F:.]{2,45}")) ip = remote;
+            }
+            String inbound = m.optString("type");
+            if (!("Redir".equals(inbound) || "TProxy".equals(inbound) || "TUN".equals(inbound)
+                    || "Mixed".equals(inbound) || "Socks5".equals(inbound) || "HTTP".equals(inbound))) inbound = null;
             String rule = row.optString("rule");
             if (!rule.matches("[A-Za-z0-9_-]{1,48}")) rule = null;
 
@@ -126,6 +161,7 @@ final class StreamRoute {
                 firstChain = chainKey;
                 if (network != null) result.put("network", network);
                 if (ip != null) result.put("destination_ip", ip);
+                if (inbound != null) result.put("inbound_type", inbound);
                 if (rule != null) result.put("rule", rule);
                 if (names != null) result.put("chain", names);
             } else {
@@ -135,6 +171,7 @@ final class StreamRoute {
                 result.put("multiple_sockets", true);
                 if (!java.util.Objects.equals(network, result.optString("network", null))) result.remove("network");
                 if (!java.util.Objects.equals(ip, result.optString("destination_ip", null))) result.remove("destination_ip");
+                if (!java.util.Objects.equals(inbound, result.optString("inbound_type", null))) result.remove("inbound_type");
                 if (!java.util.Objects.equals(rule, result.optString("rule", null))) result.remove("rule");
             }
         }

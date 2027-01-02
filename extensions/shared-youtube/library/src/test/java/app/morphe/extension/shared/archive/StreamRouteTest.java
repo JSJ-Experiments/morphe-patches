@@ -50,5 +50,14 @@ public class StreamRouteTest {
                 .put("chains", new JSONArray().put("other-node")).put("rule", "DomainSuffix");
         rows.put(otherProxy);
         assertNull(StreamRoute.match(response, host));
+        // Fake-IP falls back to remoteDestination and retains allowlisted inbound_type
+        JSONObject redir = new JSONObject().put("metadata", new JSONObject().put("host", host)
+                .put("type", "Redir").put("destinationIP", "198.18.0.5").put("remoteDestination", "203.0.113.9")
+                .put("network", "tcp"))
+                .put("chains", new JSONArray().put("cf-node")).put("rule", "RuleSet");
+        JSONObject fakeIpRoute = StreamRoute.match(new JSONObject().put("connections", new JSONArray().put(redir)), host);
+        assertNotNull(fakeIpRoute);
+        assertEquals("203.0.113.9", fakeIpRoute.getString("destination_ip"));
+        assertEquals("Redir", fakeIpRoute.getString("inbound_type"));
     }
 }
