@@ -335,9 +335,10 @@ public final class TextArchive {
             try {
                 JSONObject body=new JSONObject().put("videoId",video).put("context",new JSONObject()
                         .put("client",new JSONObject().put("clientName","ANDROID").put("clientVersion","20.10.38")));
-                JSONObject player=request("https://www.youtube.com/youtubei/v1/player?prettyPrint=false",body);
+                JSONObject player=request("https://www.youtube.com/youtubei/v1/player?prettyPrint=false"+
+                        "&fields=videoDetails,microformat.playerMicroformatRenderer,captions,playabilityStatus.status,playerConfig.audioConfig",body);
                 JSONObject metadata=ArchiveText.metadata(player,video);
-                if (metadata.length()==0 || player.optJSONObject("videoDetails")==null) throw new Failure("no_details");
+                if (metadata.length()==0 || player.optJSONObject("videoDetails")==null) throw new Failure(missingDetails(player));
                 metadata.put("source","player");
                 long observed=System.currentTimeMillis();
                 if (!ListeningArchive.queryBlocking(store->{
@@ -398,6 +399,18 @@ public final class TextArchive {
 
     private static final class Failure extends IOException {
         Failure(String code) { super(code); }
+    }
+
+    static String missingDetails(JSONObject player) {
+        JSONObject status=player.optJSONObject("playabilityStatus");
+        if (status==null) return "no_details";
+        return switch(status.optString("status")) {
+            case "LOGIN_REQUIRED" -> "login_required";
+            case "UNPLAYABLE" -> "unplayable";
+            case "AGE_CHECK_REQUIRED","CONTENT_CHECK_REQUIRED" -> "confirmation_required";
+            case "ERROR" -> "player_error";
+            default -> "no_details";
+        };
     }
 
     private static String diagnostic(Exception ex) {

@@ -113,6 +113,29 @@ final class ArchiveStore {
         }
         ensureColumn("events", "account_id", "TEXT NOT NULL DEFAULT ''");
         ensureColumn("events", "synced", "INTEGER NOT NULL DEFAULT 0");
+        if (db.getVersion()<4) {
+            db.beginTransaction();
+            try {
+                for (String table:new String[]{"spans","events","audio_tracks","cues","text_jobs","caption_retry"}) {
+                    String column=switch(table) {
+                        case "spans","events","audio_tracks" -> "account_id";
+                        default -> "account";
+                    };
+                    List<String> old=new ArrayList<>();
+                    try (Cursor cursor=db.rawQuery("SELECT DISTINCT "+column+" FROM "+table+
+                            " WHERE "+column+"!=''",null)) {
+                        while (cursor.moveToNext()) old.add(cursor.getString(0));
+                    }
+                    for (String account:old) {
+                        String alias=ListeningArchive.profileId(account);
+                        if (!account.equals(alias)) db.execSQL("UPDATE "+table+" SET "+column+"=? WHERE "+column+"=?",
+                                new Object[]{alias,account});
+                    }
+                }
+                db.setVersion(4);
+                db.setTransactionSuccessful();
+            } finally { db.endTransaction(); }
+        }
     }
 
     private void ensureColumn(String table, String column, String definition) {

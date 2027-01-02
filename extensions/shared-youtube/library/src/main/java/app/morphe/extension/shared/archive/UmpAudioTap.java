@@ -261,6 +261,7 @@ final class UmpAudioTap {
                 }
                 pos = lastReadEndPos;
                 partRemaining = val;
+                if (metrics!=null) metrics.umpPart(partType);
                 preparePart();
                 if (partRemaining == 0) {
                     finishPart();
@@ -304,6 +305,7 @@ final class UmpAudioTap {
                         if (metrics != null) currentObservation = observation(headerId);
                         currentHeaderId = headerId;
                         ActiveSegment target = getSlot(headerId);
+                        if (target==null && metrics!=null) metrics.unmatchedMedia();
                         if (target != null && !target.aborted) {
                             currentMediaTarget = target;
                             mode = MODE_MEDIA_PAYLOAD;
@@ -704,6 +706,12 @@ final class UmpAudioTap {
         }
     }
 
+    private static boolean gzipSizeMatches(byte[] data,int size,long expected) {
+        if (size<18 || expected<=0 || expected>256*1024 || data[0]!=31 || data[1]!=(byte)139) return false;
+        return expected==((data[size-4]&255L) | (data[size-3]&255L)<<8
+                | (data[size-2]&255L)<<16 | (data[size-1]&255L)<<24);
+    }
+
     private void releaseSlot(ActiveSegment seg, boolean onlyIfComplete) {
         activeSlotCount = Math.max(0, activeSlotCount - 1);
         if (seg.buffer != null) {
@@ -715,8 +723,14 @@ final class UmpAudioTap {
         // A premature MEDIA_END is not proof of a full cluster. Never let a
         // truncated init or body permanently occupy a sequence in the store.
         if ((onlyIfComplete || seg.expectedContentLength > 0) && !seg.isCompleteByContentLength()) {
-            if (metrics != null && seg.expectedContentLength > 0) metrics.truncatedMedia();
-            return;
+            // Some producers declare the inflated init length. Only a complete gzip
+            // trailer matching that length is a candidate. The worker verifies CRC,
+            // bounds, container structure and encryption before writing anything.
+            if (!seg.isInitSeg || !gzipSizeMatches(seg.buffer,seg.length,seg.expectedContentLength)) {
+                if (metrics != null && seg.expectedContentLength > 0)
+                    metrics.truncatedMedia(seg.isInitSeg,seg.expectedContentLength,seg.length,seg.startRange,seg.buffer);
+                return;
+            }
         }
         if (seg.length <= 0) return;
         byte[] data = seg.buffer;

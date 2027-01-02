@@ -216,15 +216,25 @@ public final class ListeningArchive {
     }
 
     @Nullable
+    static String profileId(@Nullable String value) {
+        if (value==null || value.isEmpty() || value.matches("p1:[a-f0-9]{64}")) return value;
+        try {
+            return "p1:"+SettingsSync.sha256Hex("morphe-profile-v1:"+value);
+        } catch (Exception failure) {
+            throw new IllegalStateException("Unable to identify archive profile");
+        }
+    }
+
+    @Nullable
     private static String resolveCurrentAccountId() {
         try {
             Context ctx = Utils.getContext();
             String accountName = ctx == null ? null : ctx
                     .getSharedPreferences(APP_PREFERENCES_NAME, Context.MODE_PRIVATE)
                     .getString(APP_PREFERENCES_ACCOUNT_NAME_KEY, null);
-            return formatAccountId(accountName, AuthUtils.getPageId());
+            return profileId(formatAccountId(accountName, AuthUtils.getPageId()));
         } catch (RuntimeException ex) {
-            return ACCOUNT_SIGNED_OUT;
+            return null;
         }
     }
 

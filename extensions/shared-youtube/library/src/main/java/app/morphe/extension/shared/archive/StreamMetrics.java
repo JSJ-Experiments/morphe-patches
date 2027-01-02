@@ -29,7 +29,33 @@ final class StreamMetrics {
         if (!identified) missingIdentity++;
     }
 
-    void truncatedMedia() { truncatedMedia++; }
+    private int initReceived=-1, mediaReceived=-1, mediaParts, unmatched, ended;
+    private long initExpected, mediaExpected, mediaOffset;
+    private int seenTypesLow, seenTypesHigh;
+    private boolean compressedInit, clusterStart;
+
+    void umpPart(long type) {
+        if (type>=0 && type<32) seenTypesLow |= 1 << type;
+        else if (type>=32 && type<64) seenTypesHigh |= 1 << (type-32);
+        if (type==21) mediaParts++;
+        if (type==22) ended++;
+    }
+
+    void unmatchedMedia() { unmatched++; }
+
+    void truncatedMedia(boolean init,long expected,int received,long offset,byte[] data) {
+        truncatedMedia++;
+        if (init && initReceived<0) {
+            initReceived=received;
+            initExpected=expected;
+            compressedInit=received>=2 && data[0]==31 && data[1]==(byte)139;
+        } else if (!init && mediaReceived<0) {
+            mediaReceived=received;
+            mediaExpected=expected;
+            mediaOffset=offset;
+            clusterStart=received>=4 && data[0]==31 && data[1]==67 && data[2]==(byte)182 && data[3]==117;
+        }
+    }
     private int status, errors;
     private long backoff = -1, audioAhead = -1, videoAhead = -1;
 
@@ -145,7 +171,16 @@ final class StreamMetrics {
         if (initHeaders > 0) out.put("audio_init_headers", initHeaders);
         if (firstSequence >= 0) out.put("first_audio_sequence", firstSequence);
         if (missingIdentity > 0) out.put("unidentified_audio_headers", missingIdentity);
-        if (truncatedMedia > 0) out.put("truncated_audio_parts", truncatedMedia);
+        if (truncatedMedia > 0) {
+            out.put("truncated_audio_parts",truncatedMedia).put("ump_media_parts",mediaParts)
+                    .put("ump_unmatched_parts",unmatched).put("ump_end_parts",ended)
+                    .put("ump_types_low",Integer.toHexString(seenTypesLow))
+                    .put("ump_types_high",Integer.toHexString(seenTypesHigh));
+            if (initReceived>=0) out.put("init_received",initReceived).put("init_expected",initExpected)
+                    .put("gzip_init",compressedInit);
+            if (mediaReceived>=0) out.put("segment_received",mediaReceived).put("segment_expected",mediaExpected)
+                    .put("segment_offset",mediaOffset).put("cluster_start",clusterStart);
+        }
         if (audio > 0) {
             out.put("audio_itag", audio).put("audio_changes", audioChanges)
                     .put("multiple_tracks", differentTracks);

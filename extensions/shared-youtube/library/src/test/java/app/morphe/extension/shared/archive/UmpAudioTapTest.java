@@ -352,6 +352,10 @@ public class UmpAudioTapTest {
         assertEquals(2, captured.size());
         assertEquals(5, captured.get(0).length());
         assertEquals(2, sample.payload().getInt("truncated_audio_parts"));
+        assertEquals(3, sample.payload().getInt("init_received"));
+        assertEquals(3, sample.payload().getInt("segment_received"));
+        assertEquals(5, sample.payload().getInt("segment_expected"));
+        assertEquals(4, sample.payload().getInt("ump_media_parts"));
         assertEquals(2, sample.payload().getInt("audio_init_headers"));
         assertEquals(1, sample.payload().getInt("first_audio_sequence"));
     }
@@ -373,5 +377,24 @@ public class UmpAudioTapTest {
         assertEquals(6, sample.payload().getInt("truncated_audio_parts"));
         assertEquals(1, captured.size());
         assertArrayEquals(init, StreamAudioCapture.decodeInit(captured.get(0)).data());
+    }
+
+    @Test public void gzipDeclaredInflatedSizeMustVerifyBeforeWrite() throws Exception {
+        var captured = new ArrayList<UmpAudioTap.CapturedSegment>();
+        var tap = new UmpAudioTap((a,b,c,d,e,f,g) -> true,captured::add,65536,null);
+        byte[] init=java.util.Arrays.copyOf(new byte[]{26,69,-33,-93,24,83,-128,103,22,84,-82,107,-127,1},700);
+        var compressed=new ByteArrayOutputStream();
+        try (var gzip=new java.util.zip.GZIPOutputStream(compressed)) { gzip.write(init); }
+        var out=new ByteArrayOutputStream();
+        for (int expected:new int[]{699,700}) {
+            writePart(out,20,buildMediaHeader(2,"abcdefghijk",249,null,true,-1,0,-1,0,expected,2,0));
+            writePart(out,21,buildMediaPayload(2,compressed.toByteArray()));
+            writePart(out,22,buildMediaEnd(2));
+        }
+        tap.feed(ByteBuffer.wrap(out.toByteArray()));
+        assertEquals(1,captured.size());
+        assertArrayEquals(init,StreamAudioCapture.decodeInit(captured.get(0)).data());
+        captured.get(0).data()[compressed.size()-8]^=1;
+        assertThrows(IOException.class,()->StreamAudioCapture.decodeInit(captured.get(0)));
     }
 }

@@ -351,7 +351,9 @@ public class SpoofVideoStreamsPatch {
                 }
             }
 
-            SavedPlayerResponse response = SavedPlayerResponse.parseFrom(message.toByteArray());
+            byte[] serialized = message.toByteArray();
+            SavedPlayerResponse response = SavedPlayerResponse.parseFrom(serialized);
+            app.morphe.extension.shared.archive.ArchiveResponse.playerBytes(videoId, serialized);
             final boolean offline = response.hasOfflineState()
                     && response.getOfflineState().getAction() == OfflineStateAction.OFFLINE_STATE_ACTION_OK;
             if (response.hasOfflineState() && !offline) {

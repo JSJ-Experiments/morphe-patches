@@ -147,6 +147,24 @@ public final class ArchiveResponse extends UrlRequest.Callback {
         } finally { target.onSucceeded(r,i); }
     }
 
+    /** Reuse the immutable serialization already made by the app’s offline check. */
+    public static void playerBytes(String video,byte[] raw) {
+        try {
+            if (raw==null || raw.length==0 || raw.length>MAX || !ListeningArchive.enabled()) return;
+            var guard=ListeningArchive.guard();
+            if (!guard.valid()) return;
+            worker.execute(()->{
+                try {
+                    if (!guard.valid()) return;
+                    var scope=new TextArchive.Scope(ListeningArchive.historyAccount(),guard.owner(),guard.profile(),guard.generation());
+                    var player=app.morphe.extension.shared.innertube.PlayerResponseOuterClass.PlayerResponse.parseFrom(raw);
+                    if (video.equals(player.getVideoDetails().getVideoId()) && !scope.account().isEmpty())
+                        PlayerObservation.accept(guard,scope,player);
+                } catch (Exception ignored) { ListeningArchive.dropped.incrementAndGet(); }
+            });
+        } catch (RuntimeException | LinkageError ignored) {}
+    }
+
     private record Capture(ListeningArchive.Guard guard,String kind,String video,ArchiveText.Track track) {
         void parse(ByteArrayOutputStream bytes) throws Exception {
             var scope=new TextArchive.Scope(ListeningArchive.historyAccount(),guard.owner(),guard.profile(),guard.generation());

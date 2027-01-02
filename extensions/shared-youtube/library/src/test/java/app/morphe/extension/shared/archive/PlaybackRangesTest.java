@@ -115,5 +115,11 @@ public class PlaybackRangesTest {
         assertEquals("page:12345", ListeningArchive.formatAccountId(null, "12345"));
         assertEquals("signed_out", ListeningArchive.formatAccountId(null, null));
         assertNull(ListeningArchive.formatAccountId("INCOGNITO_ACCOUNT_NAME", ""));
+        String alias=ListeningArchive.profileId("user@example.com");
+        assertTrue(alias.matches("p1:[0-9a-f]{64}"));
+        assertEquals(alias,ListeningArchive.profileId(alias));
+        assertFalse(alias.equals(ListeningArchive.profileId("user@example.com#12345")));
+        assertNull(ListeningArchive.profileId(null));
+        assertEquals("",ListeningArchive.profileId(""));
     }
 }
