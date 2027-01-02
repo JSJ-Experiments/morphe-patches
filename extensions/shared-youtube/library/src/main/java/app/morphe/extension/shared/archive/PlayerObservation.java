@@ -95,17 +95,38 @@ public final class PlayerObservation {
             if (f.hasBitrate()) fmt.put("bitrate_bps",f.getBitrate());
             if (f.hasAverageBitrate()) fmt.put("avg_bitrate_bps",f.getAverageBitrate());
             if (f.hasQualityLabel()) fmt.put("qualityLabel",ArchiveText.clean(f.getQualityLabel(),32));
+            if (f.hasMimeType()) fmt.put("mimeType",ArchiveText.clean(f.getMimeType(),64));
+            if (f.hasContentLength() && f.getContentLength()>0) fmt.put("content_length",f.getContentLength());
+            if (f.hasApproxDurationMs() && f.getApproxDurationMs()>0) fmt.put("approx_duration_ms",f.getApproxDurationMs());
             if (f.hasAudioSampleRate()) fmt.put("sample_rate_hz",f.getAudioSampleRate());
             if (f.hasAudioChannels()) fmt.put("channels",f.getAudioChannels());
             if (f.hasAudioTrack()) {
                 var at=f.getAudioTrack();
                 if (at.hasId()) fmt.put("audio_track_id",ArchiveText.clean(at.getId(),32));
+                if (at.hasDisplayName()) fmt.put("audio_track_name",ArchiveText.clean(at.getDisplayName(),64));
+                if (at.hasAudioIsDefault() && at.getAudioIsDefault()) fmt.put("audio_default",true);
                 if (at.hasIsAutoDubbed() && at.getIsAutoDubbed()) fmt.put("auto_dubbed",true);
             }
             offered.put(fmt);
             if (offered.length()>=40) break;
         }
         if (offered.length()>0) out.put("offered",offered);
+        if (response.hasPlayerConfig()) {
+            var pc=response.getPlayerConfig();
+            JSONObject cfg=new JSONObject();
+            if (pc.hasExoPlayerConfig()) {
+                var exo=pc.getExoPlayerConfig();
+                if (exo.hasMaxReadAheadMediaTimeMs() && exo.getMaxReadAheadMediaTimeMs()>0)
+                    cfg.put("max_readahead_ms",exo.getMaxReadAheadMediaTimeMs());
+                if (exo.hasLowWatermarkMs() && exo.getLowWatermarkMs()>0)
+                    cfg.put("low_watermark_ms",exo.getLowWatermarkMs());
+                if (exo.hasHighWatermarkMs() && exo.getHighWatermarkMs()>0)
+                    cfg.put("high_watermark_ms",exo.getHighWatermarkMs());
+            }
+            if (pc.hasAudioConfig() && pc.getAudioConfig().hasMuteOnStart() && pc.getAudioConfig().getMuteOnStart())
+                cfg.put("mute_on_start",true);
+            if (cfg.length()>0) out.put("player_config",cfg);
+        }
         return out;
     }
 

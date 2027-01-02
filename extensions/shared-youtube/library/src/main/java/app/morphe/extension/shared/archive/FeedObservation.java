@@ -97,59 +97,203 @@ final class FeedObservation {
     private static final Pattern PUBLIC_THUMB=Pattern.compile(
             "^https://i\\.ytimg\\.com(/vi(?:_webp)?/([A-Za-z0-9_-]{11})/[A-Za-z0-9_-]+\\.(?:jpg|webp))(?:\\?.*)?$");
     private static final byte[] THUMB_PREFIX="https://i.ytimg.com/vi".getBytes(StandardCharsets.US_ASCII);
+    private static final Pattern VIDEO_ID_RE=Pattern.compile("[A-Za-z0-9_-]{11}");
+    private static final Pattern PLAYLIST_ID_RE=Pattern.compile("[A-Za-z0-9_-]{2,128}");
+    private static final Pattern CHANNEL_ID_RE=Pattern.compile("UC[A-Za-z0-9_-]{18,32}");
+    private static final Pattern HANDLE_RE=Pattern.compile("@[\\p{L}\\p{N}_.-]{1,100}");
+    private static final Pattern COMMENT_ID_RE=Pattern.compile("[A-Za-z0-9_.-]{1,128}");
+
+    private static final int MAX_PROTO_CARDS=120;
+
+    private static final class ChannelInfo {
+        final String id;
+        String name="";
+        String handle="";
+        ChannelInfo(String id) { this.id=id; }
+    }
+
+    private static final class ProtoState {
+        final boolean allowComments;
+        final LinkedHashMap<String,String> thumbs=new LinkedHashMap<>();
+        final LinkedHashMap<String,String> cardTitles=new LinkedHashMap<>();
+        final LinkedHashMap<String,String> cardAuthors=new LinkedHashMap<>();
+        final LinkedHashMap<String,String> cardSubtitles=new LinkedHashMap<>();
+        final LinkedHashMap<String,String> cardDurations=new LinkedHashMap<>();
+        final java.util.LinkedHashSet<String> shelves=new java.util.LinkedHashSet<>();
+        final java.util.LinkedHashSet<String> chips=new java.util.LinkedHashSet<>();
+        final JSONArray comments=new JSONArray();
+        final LinkedHashMap<String,ChannelInfo> channels=new LinkedHashMap<>();
+        final LinkedHashMap<String,LinkedHashMap<String,Integer>> playlistTracks=new LinkedHashMap<>();
+        final java.util.LinkedHashSet<String> playlistLinks=new java.util.LinkedHashSet<>();
+        final java.util.LinkedHashSet<String> playlistLabels=new java.util.LinkedHashSet<>();
+        final JSONArray posts=new JSONArray();
+        final java.util.HashSet<String> postKeys=new java.util.HashSet<>();
+        JSONObject panel;
+        int budget=18000;
+
+        ProtoState(boolean allowComments) { this.allowComments=allowComments; }
+
+        void putThumb(String vid,String thumbPath) {
+            if (thumbs.size()>=MAX_PROTO_CARDS && !thumbs.containsKey(vid)) return;
+            String prev=thumbs.get(vid);
+            if (prev==null || (prev.isEmpty() && !thumbPath.isEmpty())) thumbs.put(vid,thumbPath);
+        }
+
+        void putTitle(String vid,String title) {
+            if (!vid.isEmpty() && !title.isEmpty() && cardTitles.size()<MAX_PROTO_CARDS) cardTitles.putIfAbsent(vid,title);
+        }
+
+        void putAuthor(String vid,String author) {
+            if (!vid.isEmpty() && !author.isEmpty() && cardAuthors.size()<MAX_PROTO_CARDS) cardAuthors.putIfAbsent(vid,author);
+        }
+
+        void putSubtitle(String vid,String sub) {
+            if (!vid.isEmpty() && !sub.isEmpty() && cardSubtitles.size()<MAX_PROTO_CARDS) cardSubtitles.putIfAbsent(vid,sub);
+        }
+
+        void putDuration(String vid,String dur) {
+            if (!vid.isEmpty() && !dur.isEmpty() && cardDurations.size()<MAX_PROTO_CARDS) cardDurations.putIfAbsent(vid,dur);
+        }
+
+        void putChannel(String cid,String name,String handle) {
+            if (cid.isEmpty() || (channels.size()>=32 && !channels.containsKey(cid))) return;
+            ChannelInfo info=channels.get(cid);
+            if (info==null) {
+                info=new ChannelInfo(cid);
+                channels.put(cid,info);
+            }
+            if (info.name.isEmpty() && !name.isEmpty()) info.name=name;
+            if (info.handle.isEmpty() && !handle.isEmpty()) info.handle=handle;
+        }
+
+        void putPlaylistTrack(String pid,String vid,int index) {
+            if (pid.isEmpty() || vid.isEmpty()) return;
+            if (!playlistTracks.containsKey(pid) && playlistTracks.size()>=8) return;
+            var map=playlistTracks.computeIfAbsent(pid,k->new LinkedHashMap<>());
+            if (map.size()<MAX_PROTO_CARDS) map.putIfAbsent(vid,index);
+            // Also register the video so YTM official songs (lh3.googleusercontent.com art) appear in cards!
+            putThumb(vid,"");
+        }
+    }
+
+    static boolean isMixPlaylistId(String pid) {
+        return pid!=null && (pid.startsWith("RD") || pid.startsWith("VLRD"));
+    }
+
+    static boolean isGeneratedPlaylistId(String pid) {
+        return pid!=null && (pid.startsWith("RD") || pid.startsWith("OLAK5uy_") || pid.equals("LM")
+                || pid.equals("LL") || pid.equals("WL") || pid.startsWith("MPREb_"));
+    }
 
     /**
      * Strictly allowlisted protobuf wire scan for native Android InnerTube responses.
      * Extracts:
      *  - Canonical public i.ytimg.com video thumbnails (query stripped) & 11-char video IDs.
-     *  - Allowlisted LockupViewModel (8179), VideoWithContextModel (232954548), and ShortsLockupViewModel (518308277) titles.
-     *  - Allowlisted PlaylistPanelRenderer (50631000) Mix / playlist queue panels (title, playlistId, ordered items, authors).
-     *  - Allowlisted ShelfHeaderData titles (229393850 / 312131490 / 315733268 -> title field 20).
-     *  - Allowlisted Litho filter chip labels (2222 -> 7 -> 515398970 -> 1).
-     *  - Allowlisted CommentModel (203234692 -> 1 -> 2 -> id/content) only when comments capture is enabled.
+     *  - Card titles, subtitles (channel/views/age), authors & durations from LockupViewModel (8179),
+     *    VideoWithContextModel (232954548), GridVideoModel (234662488), CompactVideoModel (232971250),
+     *    and ShortsLockupViewModel (518308277).
+     *  - PlaylistPanelRenderer (50631000) Mix / playlist panels & WatchEndpoint (48687757) playlist pages
+     *    across YT and YTM (private, public, generated Mixes, Albums, Watch Later, Liked Music, user-named).
+     *  - Channel cards & links (CompactChannelModel 463210517, BrowseEndpoint 48687626, CompactPlaylistModel 202672916).
+     *  - Shelf headers, Litho filter chips, community posts/polls, and comments (gated by allowComments).
      * Never retains tokens, visitorData, trackingParams, or signed URLs.
      */
     static JSONObject readProtobuf(byte[] raw,String endpoint,boolean search,boolean allowComments) throws Exception {
         if (raw==null || raw.length==0 || (!search && privateSearch(endpoint))) return null;
-        var thumbs=new LinkedHashMap<String,String>();
-        var cardTitles=new LinkedHashMap<String,String>();
-        var cardAuthors=new LinkedHashMap<String,String>();
-        var shelves=new java.util.LinkedHashSet<String>();
-        var chips=new java.util.LinkedHashSet<String>();
-        var comments=new JSONArray();
-        JSONObject[] panelHolder={null};
-        int[] budget={12000};
-        scanProto(raw,0,raw.length,0,budget,allowComments,thumbs,cardTitles,cardAuthors,shelves,chips,comments,panelHolder);
-        if (thumbs.isEmpty() && shelves.isEmpty() && chips.isEmpty() && comments.length()==0 && panelHolder[0]==null) return null;
+        ProtoState st=new ProtoState(allowComments);
+        scanProto(raw,0,raw.length,0,st);
+        if (st.thumbs.isEmpty() && st.shelves.isEmpty() && st.chips.isEmpty() && st.comments.length()==0
+                && st.panel==null && st.channels.isEmpty() && st.playlistTracks.isEmpty()
+                && st.posts.length()==0 && st.playlistLabels.isEmpty()) return null;
         JSONObject out=new JSONObject().put("source",endpoint).put("evidence","fetched").put("format","protobuf");
-        if (!thumbs.isEmpty()) {
+        if (!st.thumbs.isEmpty()) {
             JSONArray items=new JSONArray(), cards=new JSONArray();
             int rank=0;
-            for (var e:thumbs.entrySet()) {
+            for (var e:st.thumbs.entrySet()) {
                 rank++;
-                items.put(e.getKey());
-                JSONObject c=new JSONObject().put("id",e.getKey()).put("rank",rank);
+                String vid=e.getKey();
+                items.put(vid);
+                JSONObject c=new JSONObject().put("id",vid).put("rank",rank);
                 if (!e.getValue().isEmpty()) c.put("thumbnail",e.getValue());
-                String title=cardTitles.get(e.getKey());
+                String title=st.cardTitles.get(vid);
                 if (title!=null && !title.isEmpty()) c.put("title",title);
-                String author=cardAuthors.get(e.getKey());
+                String author=st.cardAuthors.get(vid);
                 if (author!=null && !author.isEmpty()) c.put("author",author);
+                String sub=st.cardSubtitles.get(vid);
+                if (sub!=null && !sub.isEmpty()) c.put("subtitle",sub);
+                String dur=st.cardDurations.get(vid);
+                if (dur!=null && !dur.isEmpty()) c.put("duration",dur);
                 cards.put(c);
             }
             out.put("items",items).put("cards",cards);
         }
-        if (panelHolder[0]!=null) out.put("panel",panelHolder[0]);
-        if (!shelves.isEmpty()) {
+        if (st.panel!=null) out.put("panel",st.panel);
+        if (!st.playlistTracks.isEmpty()) {
+            JSONArray pls=new JSONArray();
+            for (var entry:st.playlistTracks.entrySet()) {
+                String pid=entry.getKey();
+                var tracks=entry.getValue();
+                if (tracks.isEmpty()) continue;
+                JSONArray tArr=new JSONArray();
+                for (var tr:tracks.entrySet()) {
+                    String vid=tr.getKey();
+                    JSONObject item=new JSONObject().put("id",vid);
+                    if (tr.getValue()>=0) item.put("index",tr.getValue());
+                    String title=st.cardTitles.get(vid);
+                    if (title!=null && !title.isEmpty()) item.put("title",title);
+                    String author=st.cardAuthors.get(vid);
+                    if (author!=null && !author.isEmpty()) item.put("author",author);
+                    String sub=st.cardSubtitles.get(vid);
+                    if (sub!=null && !sub.isEmpty()) item.put("subtitle",sub);
+                    String thumb=st.thumbs.get(vid);
+                    if (thumb!=null && !thumb.isEmpty()) item.put("thumbnail",thumb);
+                    tArr.put(item);
+                }
+                JSONObject pl=new JSONObject()
+                        .put("playlist_id",pid)
+                        .put("is_mix",isMixPlaylistId(pid))
+                        .put("is_generated",isGeneratedPlaylistId(pid))
+                        .put("items",tArr)
+                        .put("item_count",tArr.length());
+                if (st.panel!=null && pid.equals(st.panel.optString("playlist_id","")) && st.panel.has("title")) {
+                    pl.put("title",st.panel.getString("title"));
+                }
+                pls.put(pl);
+            }
+            if (pls.length()>0) out.put("playlists",pls);
+        }
+        if (!st.channels.isEmpty()) {
+            JSONArray chArr=new JSONArray();
+            for (ChannelInfo ch:st.channels.values()) {
+                JSONObject c=new JSONObject().put("id",ch.id);
+                if (!ch.name.isEmpty()) c.put("name",ch.name);
+                if (!ch.handle.isEmpty()) c.put("handle",ch.handle);
+                chArr.put(c);
+            }
+            out.put("channels",chArr);
+        }
+        if (!st.playlistLinks.isEmpty()) {
+            JSONArray plLinks=new JSONArray();
+            for (String p:st.playlistLinks) plLinks.put(p);
+            out.put("playlist_links",plLinks);
+        }
+        if (!st.playlistLabels.isEmpty()) {
+            JSONArray plLabels=new JSONArray();
+            for (String l:st.playlistLabels) plLabels.put(l);
+            out.put("playlist_labels",plLabels);
+        }
+        if (st.posts.length()>0) out.put("posts",st.posts);
+        if (!st.shelves.isEmpty()) {
             JSONArray sArr=new JSONArray();
-            for (String s:shelves) sArr.put(s);
+            for (String s:st.shelves) sArr.put(s);
             out.put("shelves",sArr);
         }
-        if (!chips.isEmpty()) {
+        if (!st.chips.isEmpty()) {
             JSONArray cArr=new JSONArray();
-            for (String ch:chips) cArr.put(ch);
+            for (String ch:st.chips) cArr.put(ch);
             out.put("chips",cArr);
         }
-        if (comments.length()>0) out.put("comments",comments);
+        if (st.comments.length()>0) out.put("comments",st.comments);
         return out;
     }
 
@@ -182,6 +326,24 @@ final class FeedObservation {
         return "";
     }
 
+    private static String readStringOrAttributed(byte[] raw,int off,int len,int maxLen) {
+        if (len<=0) return "";
+        String nested=readProtoStringField(raw,off,len,1,maxLen);
+        if (!nested.isEmpty()) return nested;
+        if (len<=maxLen*4 && looksPrintableUtf8(raw,off,len)) {
+            return ArchiveText.clean(new String(raw,off,len,StandardCharsets.UTF_8),maxLen);
+        }
+        return "";
+    }
+
+    private static boolean looksPrintableUtf8(byte[] raw,int off,int len) {
+        for (int i=0;i<len;i++) {
+            int b=raw[off+i]&0xff;
+            if (b<0x20 && b!='\n' && b!='\r' && b!='\t') return false;
+        }
+        return true;
+    }
+
     private static String findFirstThumbVideoId(byte[] raw,int off,int len,int depth) {
         if (depth>8 || len<=0) return "";
         CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
@@ -208,7 +370,7 @@ final class FeedObservation {
     }
 
     private static void readShelfHeader(byte[] raw,int off,int len,int nestedField,java.util.LinkedHashSet<String> shelves) {
-        if (shelves.size()>=16) return;
+        if (shelves.size()>=24) return;
         CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
         try {
             while (!in.isAtEnd()) {
@@ -295,7 +457,7 @@ final class FeedObservation {
                                     pIn.skipRawBytes(s);
                                     if (pf==1 && s>0 && s<=128) {
                                         String cand=new String(raw,sp,s,StandardCharsets.US_ASCII);
-                                        if (cand.matches("[A-Za-z0-9_.-]{1,128}")) cid=cand;
+                                        if (COMMENT_ID_RE.matcher(cand).matches()) cid=cand;
                                     } else if (pf==3 && s>0 && s<=4096) {
                                         body=readProtoStringField(raw,sp,s,1,768);
                                     }
@@ -317,8 +479,408 @@ final class FeedObservation {
         } catch (Exception ignored) {}
     }
 
-    private static void readVideoWithContextModel(byte[] raw,int off,int len,LinkedHashMap<String,String> cardTitles) {
-        if (cardTitles.size()>=80) return;
+    private static void readWatchEndpoint(byte[] raw,int off,int len,ProtoState st) {
+        // Verified in playlist_queue.proto & PlayAlbumSongsPatch: WatchEndpoint (48687757) -> video_id (1), playlist_id (2), index (3)
+        String vid="", pid="";
+        int index=-1;
+        CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
+        try {
+            while (!in.isAtEnd()) {
+                int tag=in.readTag();
+                if (tag==0) break;
+                int f=WireFormat.getTagFieldNumber(tag), w=WireFormat.getTagWireType(tag);
+                if (w==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                    int size=in.readRawVarint32();
+                    if (size<0 || size>len-in.getTotalBytesRead()) break;
+                    int pos=off+in.getTotalBytesRead();
+                    in.skipRawBytes(size);
+                    if (f==1 && size==11) {
+                        String cand=new String(raw,pos,size,StandardCharsets.US_ASCII);
+                        if (VIDEO_ID_RE.matcher(cand).matches()) vid=cand;
+                    } else if (f==2 && size>=2 && size<=128) {
+                        String cand=new String(raw,pos,size,StandardCharsets.US_ASCII);
+                        if (PLAYLIST_ID_RE.matcher(cand).matches()) pid=cand;
+                    }
+                } else if (f==3 && w==WireFormat.WIRETYPE_VARINT) {
+                    int v=in.readUInt32();
+                    if (v>=0 && v<50000) index=v;
+                } else if (!in.skipField(tag)) break;
+            }
+        } catch (java.io.IOException ignored) {}
+        if (!vid.isEmpty()) {
+            if (!pid.isEmpty()) st.putPlaylistTrack(pid,vid,index);
+            else st.putThumb(vid,"");
+        }
+    }
+
+    private static String extractBrowseIdFromCommandHolder(byte[] raw,int off,int len) {
+        // InnertubeCommandHolder -> innertubeCommand (169495254) -> browseEndpoint (48687626) -> browseId (2)
+        CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
+        try {
+            while (!in.isAtEnd()) {
+                int tag=in.readTag();
+                if (tag==0) break;
+                int f=WireFormat.getTagFieldNumber(tag), w=WireFormat.getTagWireType(tag);
+                if (w==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                    int s=in.readRawVarint32();
+                    if (s<0 || s>len-in.getTotalBytesRead()) break;
+                    int p=off+in.getTotalBytesRead();
+                    in.skipRawBytes(s);
+                    if (f==169495254 && s>=4) return extractBrowseIdFromCommandHolder(raw,p,s);
+                    if (f==48687626 && s>=4) {
+                        String bid=readProtoStringField(raw,p,s,2,128);
+                        if (!bid.isEmpty()) return bid;
+                    }
+                } else if (!in.skipField(tag)) break;
+            }
+        } catch (java.io.IOException ignored) {}
+        return "";
+    }
+
+    private static void readBrowseEndpoint(byte[] raw,int off,int len,ProtoState st) {
+        // Verified in element_texts.proto & guide_response.proto: BrowseEndpoint (48687626) -> browseId (2), canonicalBaseUrl (4)
+        String bid="", canonical="";
+        CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
+        try {
+            while (!in.isAtEnd()) {
+                int tag=in.readTag();
+                if (tag==0) break;
+                int f=WireFormat.getTagFieldNumber(tag), w=WireFormat.getTagWireType(tag);
+                if (w==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                    int size=in.readRawVarint32();
+                    if (size<0 || size>len-in.getTotalBytesRead()) break;
+                    int pos=off+in.getTotalBytesRead();
+                    in.skipRawBytes(size);
+                    if (f==2 && size>=2 && size<=128) {
+                        bid=new String(raw,pos,size,StandardCharsets.US_ASCII);
+                    } else if (f==4 && size>=2 && size<=160) {
+                        canonical=new String(raw,pos,size,StandardCharsets.UTF_8);
+                    }
+                } else if (!in.skipField(tag)) break;
+            }
+        } catch (java.io.IOException ignored) {}
+        if (bid.isEmpty()) return;
+        if (CHANNEL_ID_RE.matcher(bid).matches()) {
+            String handle="";
+            int at=canonical.indexOf("/@");
+            if (at>=0) {
+                String cand=canonical.substring(at+1);
+                if (HANDLE_RE.matcher(cand).matches()) handle=cand;
+            }
+            st.putChannel(bid,"",handle);
+        } else if ((bid.startsWith("VL") || bid.startsWith("MPREb_") || bid.startsWith("OLAK5uy_"))
+                && PLAYLIST_ID_RE.matcher(bid).matches() && st.playlistLinks.size()<24) {
+            st.playlistLinks.add(bid);
+        }
+    }
+
+    private static void readCompactChannelModel(byte[] raw,int off,int len,ProtoState st) {
+        // Verified in element_texts.proto: CompactChannelModel (463210517) -> data (1) -> name (2), endpoint (5), handle (10)
+        CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
+        try {
+            while (!in.isAtEnd()) {
+                int tag=in.readTag();
+                if (tag==0) break;
+                if (WireFormat.getTagFieldNumber(tag)==1 && WireFormat.getTagWireType(tag)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                    int dSize=in.readRawVarint32();
+                    if (dSize<=0 || dSize>len-in.getTotalBytesRead()) return;
+                    int dPos=off+in.getTotalBytesRead();
+                    String name="", handle="", cid="";
+                    CodedInputStream dIn=CodedInputStream.newInstance(raw,dPos,dSize);
+                    while (!dIn.isAtEnd()) {
+                        int dt=dIn.readTag();
+                        if (dt==0) break;
+                        int df=WireFormat.getTagFieldNumber(dt), dw=WireFormat.getTagWireType(dt);
+                        if (dw==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                            int s=dIn.readRawVarint32();
+                            if (s<0 || s>dSize-dIn.getTotalBytesRead()) break;
+                            int sp=dPos+dIn.getTotalBytesRead();
+                            dIn.skipRawBytes(s);
+                            if (df==2 && s>0 && s<=256) name=ArchiveText.clean(new String(raw,sp,s,StandardCharsets.UTF_8),128);
+                            else if (df==10 && s>0 && s<=128) {
+                                String cand=ArchiveText.clean(new String(raw,sp,s,StandardCharsets.UTF_8),100);
+                                if (HANDLE_RE.matcher(cand).matches()) handle=cand;
+                            } else if (df==5 && s>=4 && s<=4096) {
+                                String bid=extractBrowseIdFromCommandHolder(raw,sp,s);
+                                if (CHANNEL_ID_RE.matcher(bid).matches()) cid=bid;
+                            }
+                        } else if (!dIn.skipField(dt)) break;
+                    }
+                    if (!cid.isEmpty()) st.putChannel(cid,name,handle);
+                    return;
+                }
+                if (!in.skipField(tag)) break;
+            }
+        } catch (java.io.IOException ignored) {}
+    }
+
+    private static void readCompactPlaylistModel(byte[] raw,int off,int len,ProtoState st) {
+        if (st.playlistLabels.size()>=24) return;
+        // Verified in feed_card_layout.proto: CompactPlaylistModel (202672916) -> data (16) -> accessibilityText (5)
+        CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
+        try {
+            while (!in.isAtEnd()) {
+                int tag=in.readTag();
+                if (tag==0) break;
+                if (WireFormat.getTagFieldNumber(tag)==16 && WireFormat.getTagWireType(tag)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                    int s=in.readRawVarint32();
+                    if (s>0 && s<=len-in.getTotalBytesRead()) {
+                        String label=readProtoStringField(raw,off+in.getTotalBytesRead(),s,5,160);
+                        if (!label.isEmpty()) st.playlistLabels.add(label);
+                    }
+                    return;
+                }
+                if (!in.skipField(tag)) break;
+            }
+        } catch (java.io.IOException ignored) {}
+    }
+
+    private static void readPostModel(byte[] raw,int off,int len,boolean isPoll,boolean isShelf,ProtoState st) {
+        if (st.posts.length()>=12) return;
+        // Verified in element_texts.proto: PostModel/VideoPostModel/PollPostModel/ShelfPostModel
+        String author="", cid="", text="";
+        JSONArray pollOptions=new JSONArray();
+        CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
+        try {
+            int dataField=isShelf?4:1;
+            while (!in.isAtEnd()) {
+                int tag=in.readTag();
+                if (tag==0) break;
+                if (WireFormat.getTagFieldNumber(tag)==dataField && WireFormat.getTagWireType(tag)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                    int dSize=in.readRawVarint32();
+                    if (dSize<=0 || dSize>len-in.getTotalBytesRead()) return;
+                    int dPos=off+in.getTotalBytesRead();
+                    CodedInputStream dIn=CodedInputStream.newInstance(raw,dPos,dSize);
+                    while (!dIn.isAtEnd()) {
+                        int dt=dIn.readTag();
+                        if (dt==0) break;
+                        int df=WireFormat.getTagFieldNumber(dt), dw=WireFormat.getTagWireType(dt);
+                        if (dw==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                            int s=dIn.readRawVarint32();
+                            if (s<0 || s>dSize-dIn.getTotalBytesRead()) break;
+                            int sp=dPos+dIn.getTotalBytesRead();
+                            dIn.skipRawBytes(s);
+                            if (df==1) {
+                                // Post (1)
+                                CodedInputStream pIn=CodedInputStream.newInstance(raw,sp,s);
+                                while (!pIn.isAtEnd()) {
+                                    int pt=pIn.readTag();
+                                    if (pt==0) break;
+                                    int pf=WireFormat.getTagFieldNumber(pt), pw=WireFormat.getTagWireType(pt);
+                                    if (pw==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                                        int ps=pIn.readRawVarint32();
+                                        if (ps<0 || ps>s-pIn.getTotalBytesRead()) break;
+                                        int pp=sp+pIn.getTotalBytesRead();
+                                        pIn.skipRawBytes(ps);
+                                        if (!isShelf && pf==3) {
+                                            // PostHeader (3) -> PostAuthor (2) -> name (1), endpoint (3)
+                                            String[] ac=readPostAuthorHolder(raw,pp,ps,2);
+                                            author=ac[0]; cid=ac[1];
+                                        } else if (!isShelf && pf==4) {
+                                            // PostText (4) -> AttributedText (1) -> content (1)
+                                            text=readNestedAttributed(raw,pp,ps,1,768);
+                                        } else if (isShelf && pf==1) {
+                                            // ShelfPostHeader (1) -> authorRow (2) -> PostAuthor (1)
+                                            CodedInputStream hIn=CodedInputStream.newInstance(raw,pp,ps);
+                                            while (!hIn.isAtEnd()) {
+                                                int ht=hIn.readTag();
+                                                if (ht==0) break;
+                                                if (WireFormat.getTagFieldNumber(ht)==2 && WireFormat.getTagWireType(ht)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                                                    int rs=hIn.readRawVarint32();
+                                                    if (rs>0 && rs<=ps-hIn.getTotalBytesRead()) {
+                                                        String[] ac=readPostAuthorHolder(raw,pp+hIn.getTotalBytesRead(),rs,1);
+                                                        author=ac[0]; cid=ac[1];
+                                                    }
+                                                    break;
+                                                }
+                                                if (!hIn.skipField(ht)) break;
+                                            }
+                                        } else if (isShelf && pf==2) {
+                                            // ShelfPostBody (2) -> ShelfPostText (3) -> AttributedText (7) -> content (1)
+                                            CodedInputStream bIn=CodedInputStream.newInstance(raw,pp,ps);
+                                            while (!bIn.isAtEnd()) {
+                                                int bt=bIn.readTag();
+                                                if (bt==0) break;
+                                                if (WireFormat.getTagFieldNumber(bt)==3 && WireFormat.getTagWireType(bt)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                                                    int ts=bIn.readRawVarint32();
+                                                    if (ts>0 && ts<=ps-bIn.getTotalBytesRead())
+                                                        text=readNestedAttributed(raw,pp+bIn.getTotalBytesRead(),ts,7,768);
+                                                    break;
+                                                }
+                                                if (!bIn.skipField(bt)) break;
+                                            }
+                                        }
+                                    } else if (!pIn.skipField(pt)) break;
+                                }
+                            } else if (isPoll && df==6) {
+                                readPollOptions(raw,sp,s,pollOptions);
+                            }
+                        } else if (!dIn.skipField(dt)) break;
+                    }
+                    break;
+                }
+                if (!in.skipField(tag)) break;
+            }
+            if (!text.isEmpty() || pollOptions.length()>0) {
+                String pKey=author+"|"+text;
+                if (st.postKeys.add(pKey)) {
+                    JSONObject item=new JSONObject();
+                    if (!author.isEmpty()) item.put("author",author);
+                    if (!cid.isEmpty()) {
+                        item.put("channel_id",cid);
+                        st.putChannel(cid,author,"");
+                    }
+                    if (!text.isEmpty()) item.put("text",text);
+                    if (pollOptions.length()>0) item.put("poll_options",pollOptions);
+                    st.posts.put(item);
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static String[] readPostAuthorHolder(byte[] raw,int off,int len,int authorField) {
+        String name="", cid="";
+        CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
+        try {
+            while (!in.isAtEnd()) {
+                int tag=in.readTag();
+                if (tag==0) break;
+                if (WireFormat.getTagFieldNumber(tag)==authorField && WireFormat.getTagWireType(tag)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                    int s=in.readRawVarint32();
+                    if (s<=0 || s>len-in.getTotalBytesRead()) break;
+                    int p=off+in.getTotalBytesRead();
+                    CodedInputStream aIn=CodedInputStream.newInstance(raw,p,s);
+                    while (!aIn.isAtEnd()) {
+                        int at=aIn.readTag();
+                        if (at==0) break;
+                        int af=WireFormat.getTagFieldNumber(at), aw=WireFormat.getTagWireType(at);
+                        if (aw==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                            int as=aIn.readRawVarint32();
+                            if (as<0 || as>s-aIn.getTotalBytesRead()) break;
+                            int ap=p+aIn.getTotalBytesRead();
+                            aIn.skipRawBytes(as);
+                            if (af==1 && as>0 && as<=256) name=ArchiveText.clean(new String(raw,ap,as,StandardCharsets.UTF_8),128);
+                            else if (af==3 && as>=4 && as<=4096) {
+                                String bid=extractBrowseIdFromCommandHolder(raw,ap,as);
+                                if (CHANNEL_ID_RE.matcher(bid).matches()) cid=bid;
+                            }
+                        } else if (!aIn.skipField(at)) break;
+                    }
+                    break;
+                }
+                if (!in.skipField(tag)) break;
+            }
+        } catch (java.io.IOException ignored) {}
+        return new String[]{name,cid};
+    }
+
+    private static String readNestedAttributed(byte[] raw,int off,int len,int attrField,int maxLen) {
+        CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
+        try {
+            while (!in.isAtEnd()) {
+                int tag=in.readTag();
+                if (tag==0) break;
+                if (WireFormat.getTagFieldNumber(tag)==attrField && WireFormat.getTagWireType(tag)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                    int s=in.readRawVarint32();
+                    if (s>0 && s<=len-in.getTotalBytesRead())
+                        return readProtoStringField(raw,off+in.getTotalBytesRead(),s,1,maxLen);
+                    return "";
+                }
+                if (!in.skipField(tag)) break;
+            }
+        } catch (java.io.IOException ignored) {}
+        return "";
+    }
+
+    private static void readPollOptions(byte[] raw,int off,int len,JSONArray out) {
+        // PollPostAttachment -> poll (1768) -> options (1) -> option (1767) -> text (1)
+        CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
+        try {
+            while (!in.isAtEnd() && out.length()<8) {
+                int tag=in.readTag();
+                if (tag==0) break;
+                if (WireFormat.getTagFieldNumber(tag)==1768 && WireFormat.getTagWireType(tag)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                    int ps=in.readRawVarint32();
+                    if (ps<=0 || ps>len-in.getTotalBytesRead()) return;
+                    int pp=off+in.getTotalBytesRead();
+                    CodedInputStream pIn=CodedInputStream.newInstance(raw,pp,ps);
+                    while (!pIn.isAtEnd() && out.length()<8) {
+                        int pt=pIn.readTag();
+                        if (pt==0) break;
+                        if (WireFormat.getTagFieldNumber(pt)==1 && WireFormat.getTagWireType(pt)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                            int os=pIn.readRawVarint32();
+                            if (os<=0 || os>ps-pIn.getTotalBytesRead()) break;
+                            int op=pp+pIn.getTotalBytesRead();
+                            pIn.skipRawBytes(os);
+                            CodedInputStream oIn=CodedInputStream.newInstance(raw,op,os);
+                            while (!oIn.isAtEnd()) {
+                                int ot=oIn.readTag();
+                                if (ot==0) break;
+                                if (WireFormat.getTagFieldNumber(ot)==1767 && WireFormat.getTagWireType(ot)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                                    int ts=oIn.readRawVarint32();
+                                    if (ts>0 && ts<=os-oIn.getTotalBytesRead()) {
+                                        String opt=readProtoStringField(raw,op+oIn.getTotalBytesRead(),ts,1,128);
+                                        if (!opt.isEmpty()) out.put(opt);
+                                    }
+                                    break;
+                                }
+                                if (!oIn.skipField(ot)) break;
+                            }
+                        } else if (!pIn.skipField(pt)) break;
+                    }
+                    return;
+                }
+                if (!in.skipField(tag)) break;
+            }
+        } catch (java.io.IOException ignored) {}
+    }
+
+    private static void readListVideoData(byte[] raw,int off,int len,ProtoState st) {
+        // Shared by GridVideoModel (234662488 -> 1) and CompactVideoModel (232971250 -> 25 -> 1)
+        String id="", title="", sub="";
+        CodedInputStream vIn=CodedInputStream.newInstance(raw,off,len);
+        try {
+            while (!vIn.isAtEnd()) {
+                int vt=vIn.readTag();
+                if (vt==0) break;
+                int vf=WireFormat.getTagFieldNumber(vt), vw=WireFormat.getTagWireType(vt);
+                if (vw==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                    int s=vIn.readRawVarint32();
+                    if (s<0 || s>len-vIn.getTotalBytesRead()) break;
+                    int sp=off+vIn.getTotalBytesRead();
+                    vIn.skipRawBytes(s);
+                    if (vf==1 && id.isEmpty()) id=findFirstThumbVideoId(raw,sp,s,0);
+                    else if (vf==21) {
+                        String[] ts=extractLockupTitleAndSubtitle(raw,sp,s);
+                        if (title.isEmpty() && !ts[0].isEmpty()) title=ts[0];
+                        if (sub.isEmpty() && !ts[1].isEmpty()) sub=ts[1];
+                    } else if (vf==2) {
+                        CodedInputStream mIn=CodedInputStream.newInstance(raw,sp,s);
+                        while (!mIn.isAtEnd()) {
+                            int mt=mIn.readTag();
+                            if (mt==0) break;
+                            int mf=WireFormat.getTagFieldNumber(mt), mw=WireFormat.getTagWireType(mt);
+                            if (mw==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                                int ms=mIn.readRawVarint32();
+                                if (ms<0 || ms>s-mIn.getTotalBytesRead()) break;
+                                int mp=sp+mIn.getTotalBytesRead();
+                                mIn.skipRawBytes(ms);
+                                if (mf==1 && title.isEmpty()) title=readStringOrAttributed(raw,mp,ms,160);
+                                else if (mf==2 && sub.isEmpty()) sub=readStringOrAttributed(raw,mp,ms,160);
+                            } else if (!mIn.skipField(mt)) break;
+                        }
+                    }
+                } else if (!vIn.skipField(vt)) break;
+            }
+        } catch (java.io.IOException ignored) {}
+        if (!id.isEmpty()) {
+            st.putTitle(id,title);
+            st.putSubtitle(id,sub);
+        }
+    }
+
+    private static void readVideoWithContextModel(byte[] raw,int off,int len,ProtoState st) {
+        if (st.cardTitles.size()>=MAX_PROTO_CARDS) return;
         // Verified in element_texts.proto: VideoWithContextModel (232954548) -> data (18) -> videoData (1)
         CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
         try {
@@ -337,7 +899,7 @@ final class FeedObservation {
                             int vSize=dIn.readRawVarint32();
                             if (vSize<=0 || vSize>dSize-dIn.getTotalBytesRead()) return;
                             int vPos=dPos+dIn.getTotalBytesRead();
-                            String id="", title="";
+                            String id="", title="", sub="", dur="";
                             CodedInputStream vIn=CodedInputStream.newInstance(raw,vPos,vSize);
                             while (!vIn.isAtEnd()) {
                                 int vt=vIn.readTag();
@@ -348,12 +910,24 @@ final class FeedObservation {
                                     if (s<0 || s>vSize-vIn.getTotalBytesRead()) break;
                                     int sp=vPos+vIn.getTotalBytesRead();
                                     vIn.skipRawBytes(s);
-                                    if (vf==1 && id.isEmpty()) id=findFirstThumbVideoId(raw,sp,s,0);
-                                    else if (vf==21 && title.isEmpty()) title=extractLockupTitle(raw,sp,s);
-                                    else if (vf==2 && title.isEmpty()) title=readProtoStringField(raw,sp,s,1,160);
+                                    if (vf==1) {
+                                        if (id.isEmpty()) id=findFirstThumbVideoId(raw,sp,s,0);
+                                        if (dur.isEmpty()) dur=readProtoStringField(raw,sp,s,2,24);
+                                    } else if (vf==21) {
+                                        String[] ts=extractLockupTitleAndSubtitle(raw,sp,s);
+                                        if (title.isEmpty() && !ts[0].isEmpty()) title=ts[0];
+                                        if (sub.isEmpty() && !ts[1].isEmpty()) sub=ts[1];
+                                    } else if (vf==2) {
+                                        if (title.isEmpty()) title=readProtoStringField(raw,sp,s,1,160);
+                                        if (sub.isEmpty()) sub=readProtoStringField(raw,sp,s,3,160);
+                                    }
                                 } else if (!vIn.skipField(vt)) break;
                             }
-                            if (!id.isEmpty() && !title.isEmpty()) cardTitles.putIfAbsent(id,title);
+                            if (!id.isEmpty()) {
+                                st.putTitle(id,title);
+                                st.putSubtitle(id,sub);
+                                st.putDuration(id,dur);
+                            }
                             return;
                         }
                         if (!dIn.skipField(dt)) break;
@@ -365,43 +939,34 @@ final class FeedObservation {
         } catch (java.io.IOException ignored) {}
     }
 
-    private static void readShortsLockupViewModel(byte[] raw,int off,int len,LinkedHashMap<String,String> cardTitles) {
-        if (cardTitles.size()>=80) return;
-        // Verified in element_texts.proto: ShortsLockupViewModel (518308277) -> title (22) -> text (1) -> content (1)
+    private static void readShortsLockupViewModel(byte[] raw,int off,int len,ProtoState st) {
+        if (st.cardTitles.size()>=MAX_PROTO_CARDS) return;
+        // Verified in element_texts.proto: ShortsLockupViewModel (518308277) -> title (22 -> 1 -> 1), metadata (23 -> 1 -> 1)
         String id=findFirstThumbVideoId(raw,off,len,0);
         if (id.isEmpty()) return;
+        String title="", author="";
         CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
         try {
             while (!in.isAtEnd()) {
                 int tag=in.readTag();
                 if (tag==0) break;
-                if (WireFormat.getTagFieldNumber(tag)==22 && WireFormat.getTagWireType(tag)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
-                    int tSize=in.readRawVarint32();
-                    if (tSize<=0 || tSize>len-in.getTotalBytesRead()) return;
-                    int tPos=off+in.getTotalBytesRead();
-                    CodedInputStream tIn=CodedInputStream.newInstance(raw,tPos,tSize);
-                    while (!tIn.isAtEnd()) {
-                        int tt=tIn.readTag();
-                        if (tt==0) break;
-                        if (WireFormat.getTagFieldNumber(tt)==1 && WireFormat.getTagWireType(tt)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
-                            int aSize=tIn.readRawVarint32();
-                            if (aSize>0 && aSize<=tSize-tIn.getTotalBytesRead()) {
-                                String title=readProtoStringField(raw,tPos+tIn.getTotalBytesRead(),aSize,1,160);
-                                if (!title.isEmpty()) cardTitles.putIfAbsent(id,title);
-                            }
-                            return;
-                        }
-                        if (!tIn.skipField(tt)) break;
-                    }
-                    return;
-                }
-                if (!in.skipField(tag)) break;
+                int f=WireFormat.getTagFieldNumber(tag), w=WireFormat.getTagWireType(tag);
+                if (w==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                    int s=in.readRawVarint32();
+                    if (s<0 || s>len-in.getTotalBytesRead()) break;
+                    int p=off+in.getTotalBytesRead();
+                    in.skipRawBytes(s);
+                    if (f==22 && title.isEmpty()) title=readNestedAttributed(raw,p,s,1,160);
+                    else if (f==23 && author.isEmpty()) author=readNestedAttributed(raw,p,s,1,128);
+                } else if (!in.skipField(tag)) break;
             }
         } catch (java.io.IOException ignored) {}
+        st.putTitle(id,title);
+        st.putAuthor(id,author);
     }
 
-    private static void readLockupViewModel(byte[] raw,int off,int len,LinkedHashMap<String,String> cardTitles) {
-        String id="", title="";
+    private static void readLockupViewModel(byte[] raw,int off,int len,ProtoState st) {
+        String id="", title="", sub="";
         CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
         try {
             while (!in.isAtEnd()) {
@@ -415,18 +980,22 @@ final class FeedObservation {
                     in.skipRawBytes(size);
                     if (f==4 && size==11) {
                         String cand=new String(raw,pos,size,StandardCharsets.US_ASCII);
-                        if (cand.matches("[A-Za-z0-9_-]{11}")) id=cand;
+                        if (VIDEO_ID_RE.matcher(cand).matches()) id=cand;
                     } else if (f==3 && size>=4 && size<=16384) {
-                        // LockupMetadata (3) -> LockupMetadataViewModel (8178) -> title AttributedString (1) -> content (1)
-                        title=extractLockupTitle(raw,pos,size);
+                        String[] ts=extractLockupTitleAndSubtitle(raw,pos,size);
+                        title=ts[0]; sub=ts[1];
                     }
                 } else if (!in.skipField(tag)) break;
             }
         } catch (java.io.IOException ignored) {}
-        if (!id.isEmpty() && !title.isEmpty() && cardTitles.size()<80) cardTitles.putIfAbsent(id,title);
+        if (!id.isEmpty()) {
+            st.putTitle(id,title);
+            st.putSubtitle(id,sub);
+        }
     }
 
-    private static String extractLockupTitle(byte[] raw,int off,int len) {
+    private static String[] extractLockupTitleAndSubtitle(byte[] raw,int off,int len) {
+        String title="", sub="";
         CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
         try {
             while (!in.isAtEnd()) {
@@ -435,29 +1004,78 @@ final class FeedObservation {
                 int f=WireFormat.getTagFieldNumber(tag), w=WireFormat.getTagWireType(tag);
                 if (f==8178 && w==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
                     int size=in.readRawVarint32();
-                    if (size<=0 || size>len-in.getTotalBytesRead()) return "";
+                    if (size<=0 || size>len-in.getTotalBytesRead()) break;
                     int pos=off+in.getTotalBytesRead();
                     CodedInputStream mIn=CodedInputStream.newInstance(raw,pos,size);
                     while (!mIn.isAtEnd()) {
                         int mTag=mIn.readTag();
                         if (mTag==0) break;
                         int mf=WireFormat.getTagFieldNumber(mTag), mw=WireFormat.getTagWireType(mTag);
-                        if (mf==1 && mw==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                        if (mw==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
                             int tSize=mIn.readRawVarint32();
-                            if (tSize<=0 || tSize>size-mIn.getTotalBytesRead()) return "";
+                            if (tSize<0 || tSize>size-mIn.getTotalBytesRead()) break;
                             int tPos=pos+mIn.getTotalBytesRead();
-                            // Title may be an AttributedString (field 1 = content) or direct UTF-8.
-                            String nested=readProtoStringField(raw,tPos,tSize,1,160);
-                            return !nested.isEmpty()?nested:"";
-                        }
-                        if (!mIn.skipField(mTag)) break;
+                            mIn.skipRawBytes(tSize);
+                            if (mf==1 && tSize>0 && title.isEmpty()) {
+                                title=readProtoStringField(raw,tPos,tSize,1,160);
+                            } else if (mf==3 && tSize>0 && sub.isEmpty()) {
+                                sub=extractContentMetadataSubtitle(raw,tPos,tSize);
+                            }
+                        } else if (!mIn.skipField(mTag)) break;
                     }
-                    return "";
+                    break;
                 }
                 if (!in.skipField(tag)) break;
             }
         } catch (java.io.IOException ignored) {}
-        return "";
+        return new String[]{title,sub};
+    }
+
+    private static String extractContentMetadataSubtitle(byte[] raw,int off,int len) {
+        // ContentMetadata -> ContentMetadataViewModel (514549827) -> metadataRows (1) -> metadataParts (1) -> text (2) -> content (1)
+        StringBuilder sb=new StringBuilder();
+        CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
+        try {
+            while (!in.isAtEnd()) {
+                int tag=in.readTag();
+                if (tag==0) break;
+                if (WireFormat.getTagFieldNumber(tag)==514549827 && WireFormat.getTagWireType(tag)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                    int s=in.readRawVarint32();
+                    if (s<=0 || s>len-in.getTotalBytesRead()) break;
+                    int p=off+in.getTotalBytesRead();
+                    CodedInputStream vmIn=CodedInputStream.newInstance(raw,p,s);
+                    while (!vmIn.isAtEnd() && sb.length()<180) {
+                        int vt=vmIn.readTag();
+                        if (vt==0) break;
+                        if (WireFormat.getTagFieldNumber(vt)==1 && WireFormat.getTagWireType(vt)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                            int rs=vmIn.readRawVarint32();
+                            if (rs<0 || rs>s-vmIn.getTotalBytesRead()) break;
+                            int rp=p+vmIn.getTotalBytesRead();
+                            vmIn.skipRawBytes(rs);
+                            CodedInputStream rIn=CodedInputStream.newInstance(raw,rp,rs);
+                            while (!rIn.isAtEnd() && sb.length()<180) {
+                                int rt=rIn.readTag();
+                                if (rt==0) break;
+                                if (WireFormat.getTagFieldNumber(rt)==1 && WireFormat.getTagWireType(rt)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                                    int ps=rIn.readRawVarint32();
+                                    if (ps<0 || ps>rs-rIn.getTotalBytesRead()) break;
+                                    int pp=rp+rIn.getTotalBytesRead();
+                                    rIn.skipRawBytes(ps);
+                                    String part=readNestedAttributed(raw,pp,ps,2,96);
+                                    if (!part.isEmpty()) {
+                                        if (sb.length()>0) sb.append(" · ");
+                                        sb.append(part);
+                                    }
+                                } else if (!rIn.skipField(rt)) break;
+                            }
+                        } else if (!vmIn.skipField(vt)) break;
+                    }
+                    break;
+                }
+                if (!in.skipField(tag)) break;
+            }
+        } catch (java.io.IOException ignored) {}
+        return ArchiveText.clean(sb.toString(),180);
     }
 
     private static String protoText(app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Text t,int maxLen) {
@@ -474,15 +1092,12 @@ final class FeedObservation {
 
     static JSONObject readPlaylistPanelBytes(byte[] raw,String fallbackVideoId,String fallbackPlaylistId) {
         if (raw==null || raw.length==0) return null;
-        var thumbs=new LinkedHashMap<String,String>();
-        var cardTitles=new LinkedHashMap<String,String>();
-        var cardAuthors=new LinkedHashMap<String,String>();
-        JSONObject[] panelHolder={null};
-        readPlaylistPanel(raw,0,raw.length,thumbs,cardTitles,cardAuthors,panelHolder);
-        JSONObject panel=panelHolder[0];
+        ProtoState st=new ProtoState(false);
+        readPlaylistPanel(raw,0,raw.length,st);
+        JSONObject panel=st.panel;
         if (panel==null) return null;
         try {
-            if (!panel.has("playlist_id") && fallbackPlaylistId!=null && fallbackPlaylistId.matches("[A-Za-z0-9_-]{2,128}")) {
+            if (!panel.has("playlist_id") && fallbackPlaylistId!=null && PLAYLIST_ID_RE.matcher(fallbackPlaylistId).matches()) {
                 panel.put("playlist_id",fallbackPlaylistId);
                 if (fallbackPlaylistId.startsWith("RD")) panel.put("is_mix",true);
             }
@@ -490,13 +1105,14 @@ final class FeedObservation {
                 panel.put("selected_video",fallbackVideoId);
             JSONArray cards=new JSONArray();
             int rank=0;
-            for (var e:thumbs.entrySet()) {
+            for (var e:st.thumbs.entrySet()) {
                 rank++;
-                JSONObject c=new JSONObject().put("id",e.getKey()).put("rank",rank);
+                String vid=e.getKey();
+                JSONObject c=new JSONObject().put("id",vid).put("rank",rank);
                 if (!e.getValue().isEmpty()) c.put("thumbnail",e.getValue());
-                String title=cardTitles.get(e.getKey());
+                String title=st.cardTitles.get(vid);
                 if (title!=null && !title.isEmpty()) c.put("title",title);
-                String author=cardAuthors.get(e.getKey());
+                String author=st.cardAuthors.get(vid);
                 if (author!=null && !author.isEmpty()) c.put("author",author);
                 cards.put(c);
             }
@@ -505,12 +1121,8 @@ final class FeedObservation {
         } catch (Exception ignored) { return null; }
     }
 
-    private static void readPlaylistPanel(byte[] raw,int off,int len,
-                                          LinkedHashMap<String,String> thumbs,
-                                          LinkedHashMap<String,String> cardTitles,
-                                          LinkedHashMap<String,String> cardAuthors,
-                                          JSONObject[] panelHolder) {
-        if (panelHolder[0]!=null) return;
+    private static void readPlaylistPanel(byte[] raw,int off,int len,ProtoState st) {
+        if (st.panel!=null) return;
         try {
             var panel=app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Panel
                     .parseFrom(CodedInputStream.newInstance(raw,off,len));
@@ -518,7 +1130,9 @@ final class FeedObservation {
             JSONArray panelIds=new JSONArray();
             String selectedVideo="";
             int selectedIdx=-1;
-            for (int i=0;i<Math.min(panel.getItemsCount(),64);i++) {
+            String pid=panel.getPlaylistId();
+            if (!PLAYLIST_ID_RE.matcher(pid).matches()) pid="";
+            for (int i=0;i<Math.min(panel.getItemsCount(),MAX_PROTO_CARDS);i++) {
                 var item=panel.getItems(i);
                 if (!item.hasVideo()) continue;
                 var v=item.getVideo();
@@ -535,20 +1149,14 @@ final class FeedObservation {
                     Matcher m=PUBLIC_THUMB.matcher(u);
                     if (m.matches()) thumbPath=m.group(1);
                 }
-                if (thumbs.size()<80) {
-                    String prev=thumbs.get(vid);
-                    if (prev==null || (prev.isEmpty() && !thumbPath.isEmpty())) thumbs.put(vid,thumbPath);
-                }
-                String title=protoText(v.hasTitle()?v.getTitle():null,160);
-                if (!title.isEmpty() && cardTitles.size()<80) cardTitles.putIfAbsent(vid,title);
-                String author=protoText(v.hasShortBylineText()?v.getShortBylineText():null,128);
-                if (!author.isEmpty() && cardAuthors.size()<80) cardAuthors.putIfAbsent(vid,author);
+                st.putThumb(vid,thumbPath);
+                st.putTitle(vid,protoText(v.hasTitle()?v.getTitle():null,160));
+                st.putAuthor(vid,protoText(v.hasShortBylineText()?v.getShortBylineText():null,128));
+                if (!pid.isEmpty()) st.putPlaylistTrack(pid,vid,i);
             }
             if (panelIds.length()==0) return;
-            String pid=panel.getPlaylistId();
-            if (!pid.matches("[A-Za-z0-9_-]{2,128}")) pid="";
             String pTitle=ArchiveText.clean(panel.getTitle(),160);
-            boolean isMix=pid.startsWith("RD") || pTitle.startsWith("Mix -") || pTitle.startsWith("My Mix");
+            boolean isMix=isMixPlaylistId(pid) || pTitle.startsWith("Mix -") || pTitle.startsWith("My Mix");
             JSONObject out=new JSONObject()
                     .put("is_mix",isMix)
                     .put("items",panelIds)
@@ -558,22 +1166,18 @@ final class FeedObservation {
             if (!pTitle.isEmpty()) out.put("title",pTitle);
             if (panel.getVideoCount()>0) out.put("total_count",panel.getVideoCount());
             if (!selectedVideo.isEmpty()) out.put("selected_video",selectedVideo);
-            panelHolder[0]=out;
+            st.panel=out;
         } catch (Exception ignored) {}
     }
 
-    private static void scanProto(byte[] raw,int off,int len,int depth,int[] budget,boolean allowComments,
-                                  LinkedHashMap<String,String> thumbs,LinkedHashMap<String,String> cardTitles,
-                                  LinkedHashMap<String,String> cardAuthors,
-                                  java.util.LinkedHashSet<String> shelves,java.util.LinkedHashSet<String> chips,
-                                  JSONArray comments,JSONObject[] panelHolder) {
-        if (depth>24 || budget[0]<=0 || thumbs.size()>=80 || len<=0) return;
+    private static void scanProto(byte[] raw,int off,int len,int depth,ProtoState st) {
+        if (depth>24 || st.budget<=0 || len<=0) return;
         CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
         try {
-            while (!in.isAtEnd() && budget[0]>0 && thumbs.size()<80) {
+            while (!in.isAtEnd() && st.budget>0) {
                 int tag=in.readTag();
                 if (tag==0) break;
-                budget[0]--;
+                st.budget--;
                 int f=WireFormat.getTagFieldNumber(tag), wire=WireFormat.getTagWireType(tag);
                 if (wire==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
                     int size=in.readRawVarint32();
@@ -581,16 +1185,70 @@ final class FeedObservation {
                     int pos=off+in.getTotalBytesRead();
                     in.skipRawBytes(size);
                     if (f==50631000 && size>=16 && size<=512*1024) {
-                        readPlaylistPanel(raw,pos,size,thumbs,cardTitles,cardAuthors,panelHolder);
+                        readPlaylistPanel(raw,pos,size,st);
                         continue;
+                    } else if (f==48687757 && size>=12 && size<=4096) {
+                        readWatchEndpoint(raw,pos,size,st);
+                        continue;
+                    } else if (f==48687626 && size>=4 && size<=4096) {
+                        readBrowseEndpoint(raw,pos,size,st);
+                        continue;
+                    } else if (f==463210517 && size>=8 && size<=16384) {
+                        readCompactChannelModel(raw,pos,size,st);
+                        continue;
+                    } else if (f==202672916 && size>=6 && size<=16384) {
+                        readCompactPlaylistModel(raw,pos,size,st);
                     } else if (f==8179 && size>=16 && size<=65536) {
-                        readLockupViewModel(raw,pos,size,cardTitles);
+                        readLockupViewModel(raw,pos,size,st);
                     } else if (f==232954548 && size>=16 && size<=65536) {
-                        readVideoWithContextModel(raw,pos,size,cardTitles);
+                        readVideoWithContextModel(raw,pos,size,st);
+                    } else if (f==234662488 && size>=12 && size<=65536) {
+                        CodedInputStream gIn=CodedInputStream.newInstance(raw,pos,size);
+                        try {
+                            while (!gIn.isAtEnd()) {
+                                int gt=gIn.readTag();
+                                if (gt==0) break;
+                                if (WireFormat.getTagFieldNumber(gt)==1 && WireFormat.getTagWireType(gt)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                                    int gs=gIn.readRawVarint32();
+                                    if (gs>0 && gs<=size-gIn.getTotalBytesRead())
+                                        readListVideoData(raw,pos+gIn.getTotalBytesRead(),gs,st);
+                                    break;
+                                }
+                                if (!gIn.skipField(gt)) break;
+                            }
+                        } catch (java.io.IOException ignored) {}
+                    } else if (f==232971250 && size>=12 && size<=65536) {
+                        CodedInputStream cIn=CodedInputStream.newInstance(raw,pos,size);
+                        try {
+                            while (!cIn.isAtEnd()) {
+                                int ct=cIn.readTag();
+                                if (ct==0) break;
+                                if (WireFormat.getTagFieldNumber(ct)==25 && WireFormat.getTagWireType(ct)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                                    int cs=cIn.readRawVarint32();
+                                    if (cs>0 && cs<=size-cIn.getTotalBytesRead()) {
+                                        int cp=pos+cIn.getTotalBytesRead();
+                                        CodedInputStream dIn=CodedInputStream.newInstance(raw,cp,cs);
+                                        while (!dIn.isAtEnd()) {
+                                            int dt=dIn.readTag();
+                                            if (dt==0) break;
+                                            if (WireFormat.getTagFieldNumber(dt)==1 && WireFormat.getTagWireType(dt)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                                                int vs=dIn.readRawVarint32();
+                                                if (vs>0 && vs<=cs-dIn.getTotalBytesRead())
+                                                    readListVideoData(raw,cp+dIn.getTotalBytesRead(),vs,st);
+                                                break;
+                                            }
+                                            if (!dIn.skipField(dt)) break;
+                                        }
+                                    }
+                                    break;
+                                }
+                                if (!cIn.skipField(ct)) break;
+                            }
+                        } catch (java.io.IOException ignored) {}
                     } else if (f==518308277 && size>=16 && size<=65536) {
-                        readShortsLockupViewModel(raw,pos,size,cardTitles);
+                        readShortsLockupViewModel(raw,pos,size,st);
                     } else if ((f==229393850 || f==315733268) && size>=4 && size<=16384) {
-                        readShelfHeader(raw,pos,size,1,shelves);
+                        readShelfHeader(raw,pos,size,1,st.shelves);
                     } else if (f==312131490 && size>=4 && size<=65536) {
                         // HorizontalShelfModel -> HorizontalShelfData (20) -> ShelfHeaderData (1) -> title (20)
                         CodedInputStream hIn=CodedInputStream.newInstance(raw,pos,size);
@@ -601,26 +1259,32 @@ final class FeedObservation {
                                 if (WireFormat.getTagFieldNumber(ht)==20 && WireFormat.getTagWireType(ht)==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
                                     int hs=hIn.readRawVarint32();
                                     if (hs>0 && hs<=size-hIn.getTotalBytesRead())
-                                        readShelfHeader(raw,pos+hIn.getTotalBytesRead(),hs,1,shelves);
+                                        readShelfHeader(raw,pos+hIn.getTotalBytesRead(),hs,1,st.shelves);
                                     break;
                                 }
                                 if (!hIn.skipField(ht)) break;
                             }
                         } catch (java.io.IOException ignored) {}
                     } else if (f==2222 && size>=4 && size<=4096) {
-                        readLithoChip(raw,pos,size,chips);
-                    } else if (allowComments && f==203234692 && size>=4 && size<=16384) {
-                        readCommentModel(raw,pos,size,comments);
+                        readLithoChip(raw,pos,size,st.chips);
+                        continue;
+                    } else if (st.allowComments && f==203234692 && size>=4 && size<=16384) {
+                        readCommentModel(raw,pos,size,st.comments);
+                        continue;
+                    } else if ((f==33555388 || f==33556213 || f==33556214 || f==33556567 || f==33562168)
+                            && size>=12 && size<=32768) {
+                        readPostModel(raw,pos,size,false,false,st);
+                    } else if ((f==33557530 || f==33557531) && size>=12 && size<=32768) {
+                        readPostModel(raw,pos,size,true,false,st);
+                    } else if (f==263835042 && size>=12 && size<=32768) {
+                        readPostModel(raw,pos,size,false,true,st);
                     }
                     if (size>=THUMB_PREFIX.length && size<=512 && hasPrefix(raw,pos,size)) {
                         String text=new String(raw,pos,size,StandardCharsets.UTF_8);
                         Matcher m=PUBLIC_THUMB.matcher(text);
-                        if (m.matches()) {
-                            String prev=thumbs.get(m.group(2));
-                            if (prev==null || prev.isEmpty()) thumbs.put(m.group(2),m.group(1));
-                        }
+                        if (m.matches()) st.putThumb(m.group(2),m.group(1));
                     } else if (size>=4 && size<=512*1024 && depth<24) {
-                        scanProto(raw,pos,size,depth+1,budget,allowComments,thumbs,cardTitles,cardAuthors,shelves,chips,comments,panelHolder);
+                        scanProto(raw,pos,size,depth+1,st);
                     }
                 } else {
                     if (!in.skipField(tag)) break;

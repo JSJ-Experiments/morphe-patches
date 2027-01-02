@@ -65,7 +65,8 @@ public final class ArchiveResponse extends UrlRequest.Callback {
             if (!path.startsWith("/youtubei/v1/")) return target;
             String endpoint=path.substring("/youtubei/v1/".length());
             return switch(endpoint) {
-                case "player","next","get_watch","browse","browse/edit_playlist","get_queue","reel/reel_watch_sequence",
+                case "player","next","get_watch","browse","browse/edit_playlist","get_queue","music/get_queue",
+                     "reel/reel_watch_sequence","reel/reel_item_watch",
                      "notification/get_notification_menu","feedback" ->
                         new ArchiveResponse(target,endpoint,"",null);
                 case "search","music/get_search_suggestions" -> SharedYouTubeSettings.ARCHIVE_SEARCHES.get()
@@ -112,7 +113,8 @@ public final class ArchiveResponse extends UrlRequest.Callback {
                         byte first=data.get(start);
                         boolean allowProto="player".equals(kind) || "browse/edit_playlist".equals(kind)
                                 || "browse".equals(kind) || "next".equals(kind) || "get_watch".equals(kind)
-                                || "search".equals(kind) || "get_queue".equals(kind) || "reel/reel_watch_sequence".equals(kind);
+                                || "search".equals(kind) || "get_queue".equals(kind) || "music/get_queue".equals(kind)
+                                || "reel/reel_watch_sequence".equals(kind) || "reel/reel_item_watch".equals(kind);
                         if (first!='{' && first!='[' && first!='<' && !allowProto) skipped=true;
                         else if (active.incrementAndGet()>4) {
                             active.decrementAndGet();
@@ -312,6 +314,17 @@ public final class ArchiveResponse extends UrlRequest.Callback {
                     db.recordEvent(now,"queue_snapshot",cur,q.toString(),scope.account());
                 } catch (Exception ignored) {}
             }
+            var playlists=summary.optJSONArray("playlists");
+            if (playlists!=null && playlists.length()>0) {
+                for (int i=0;i<Math.min(playlists.length(),6);i++) {
+                    var pl=playlists.optJSONObject(i);
+                    if (pl==null || pl.optInt("item_count",0)==0) continue;
+                    try {
+                        String pBody=new JSONObject(pl.toString()).put("source",kind).toString();
+                        if (pBody.length()<=60000) db.recordEvent(now,"playlist_snapshot","",pBody,scope.account());
+                    } catch (Exception ignored) {}
+                }
+            }
         });
     }
 
@@ -332,6 +345,12 @@ public final class ArchiveResponse extends UrlRequest.Callback {
             if ("player".equals(kind) && raw[0]!='{') {
                 PlayerObservation.accept(guard,scope,
                         app.morphe.extension.shared.innertube.PlayerResponseOuterClass.PlayerResponse.parseFrom(raw));
+                return;
+            }
+            if ("reel/reel_item_watch".equals(kind) && raw[0]!='{') {
+                var reel=app.morphe.extension.shared.innertube.ReelItemWatchResponseOuterClass
+                        .ReelItemWatchResponse.parseFrom(raw);
+                if (reel.hasPlayerResponse()) PlayerObservation.accept(guard,scope,reel.getPlayerResponse());
                 return;
             }
             String data=new String(raw,java.nio.charset.StandardCharsets.UTF_8);

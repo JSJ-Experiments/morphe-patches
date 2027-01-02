@@ -118,19 +118,22 @@ public final class ArchiveSessionSync {
                     if (queueJson != null && !dismissed) body.put("queue", queueJson);
                     byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
                     HttpURLConnection conn = (HttpURLConnection) new URL(baseUrl + "/v1/session/" + appId).openConnection();
-                    conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-                    conn.setReadTimeout(READ_TIMEOUT_MS);
-                    conn.setRequestMethod("PUT");
-                    conn.setDoOutput(true);
-                    conn.setRequestProperty("Authorization", "Bearer " + token);
-                    conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                    conn.setFixedLengthStreamingMode(payload.length);
-                    try (OutputStream out = conn.getOutputStream()) {
-                        out.write(payload);
+                    try {
+                        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                        conn.setReadTimeout(READ_TIMEOUT_MS);
+                        conn.setRequestMethod("PUT");
+                        conn.setDoOutput(true);
+                        conn.setRequestProperty("Authorization", "Bearer " + token);
+                        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                        conn.setFixedLengthStreamingMode(payload.length);
+                        try (OutputStream out = conn.getOutputStream()) {
+                            out.write(payload);
+                        }
+                        int code = conn.getResponseCode();
+                        Logger.printDebug(() -> "Continue watching session push HTTP " + code);
+                    } finally {
+                        conn.disconnect();
                     }
-                    int code = conn.getResponseCode();
-                    conn.disconnect();
-                    Logger.printDebug(() -> "Continue watching session push HTTP " + code);
                 } catch (Exception ex) {
                     Logger.printDebug(() -> "Continue watching session push skipped: " + ex.getMessage());
                 }
@@ -158,20 +161,25 @@ public final class ArchiveSessionSync {
                         String urlStr = baseUrl + "/v1/session/" + appId + "?account_hash="
                                 + URLEncoder.encode(hash, "UTF-8");
                         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-                        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-                        conn.setReadTimeout(READ_TIMEOUT_MS);
-                        conn.setRequestMethod("GET");
-                        conn.setRequestProperty("Authorization", "Bearer " + token);
-                        int code = conn.getResponseCode();
-                        if (code == 200) {
-                            byte[] raw = readBounded(conn.getInputStream(), 256 * 1024);
-                            JSONObject root = new JSONObject(new String(raw, StandardCharsets.UTF_8));
-                            JSONObject s = root.optJSONObject("session");
-                            if (s != null) {
-                                result = parseRemote(s);
+                        try {
+                            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                            conn.setReadTimeout(READ_TIMEOUT_MS);
+                            conn.setRequestMethod("GET");
+                            conn.setRequestProperty("Authorization", "Bearer " + token);
+                            int code = conn.getResponseCode();
+                            if (code == 200) {
+                                try (InputStream in = conn.getInputStream()) {
+                                    byte[] raw = readBounded(in, 256 * 1024);
+                                    JSONObject root = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+                                    JSONObject s = root.optJSONObject("session");
+                                    if (s != null) {
+                                        result = parseRemote(s);
+                                    }
+                                }
                             }
+                        } finally {
+                            conn.disconnect();
                         }
-                        conn.disconnect();
                     }
                 } catch (Exception ex) {
                     Logger.printDebug(() -> "Continue watching session pull skipped: " + ex.getMessage());

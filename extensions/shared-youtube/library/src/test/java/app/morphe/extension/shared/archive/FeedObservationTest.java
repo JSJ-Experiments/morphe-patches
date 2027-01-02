@@ -274,5 +274,84 @@ public class FeedObservationTest {
         assertTrue(direct.getBoolean("is_mix"));
         assertEquals(2,direct.getJSONArray("items").length());
         assertEquals("Metamorphose",direct.getJSONArray("cards").getJSONObject(0).getString("title"));
+
+        // Channel card (CompactChannelModel 463210517), WatchEndpoint (48687757) YTM/YT playlist page, and PollPostModel (33557531)
+        var be=new java.io.ByteArrayOutputStream();
+        var cbe=com.google.protobuf.CodedOutputStream.newInstance(be);
+        cbe.writeString(2,"UC1234567890abcdefghij"); cbe.flush();
+        var ic=new java.io.ByteArrayOutputStream();
+        var cic=com.google.protobuf.CodedOutputStream.newInstance(ic);
+        cic.writeByteArray(48687626,be.toByteArray()); cic.flush();
+        var ich=new java.io.ByteArrayOutputStream();
+        var cich=com.google.protobuf.CodedOutputStream.newInstance(ich);
+        cich.writeByteArray(169495254,ic.toByteArray()); cich.flush();
+        var ccd=new java.io.ByteArrayOutputStream();
+        var cccd=com.google.protobuf.CodedOutputStream.newInstance(ccd);
+        cccd.writeString(2,"Akashi Myu Channel");
+        cccd.writeByteArray(5,ich.toByteArray());
+        cccd.writeString(10,"@akashimyu"); cccd.flush();
+        var ccm=new java.io.ByteArrayOutputStream();
+        var cccm=com.google.protobuf.CodedOutputStream.newInstance(ccm);
+        cccm.writeByteArray(1,ccd.toByteArray()); cccm.flush();
+
+        var we1=new java.io.ByteArrayOutputStream();
+        var cwe1=com.google.protobuf.CodedOutputStream.newInstance(we1);
+        cwe1.writeString(1,"ytmSong0001"); cwe1.writeString(2,"PLprivateUserList123"); cwe1.writeUInt32(3,0); cwe1.flush();
+        var we2=new java.io.ByteArrayOutputStream();
+        var cwe2=com.google.protobuf.CodedOutputStream.newInstance(we2);
+        cwe2.writeString(1,"ytmSong0002"); cwe2.writeString(2,"PLprivateUserList123"); cwe2.writeUInt32(3,1); cwe2.flush();
+
+        var pAuth=new java.io.ByteArrayOutputStream();
+        var cpa=com.google.protobuf.CodedOutputStream.newInstance(pAuth);
+        cpa.writeString(1,"Akashi Myu Channel"); cpa.writeByteArray(3,ich.toByteArray()); cpa.flush();
+        var pHead=new java.io.ByteArrayOutputStream();
+        var cph=com.google.protobuf.CodedOutputStream.newInstance(pHead);
+        cph.writeByteArray(2,pAuth.toByteArray()); cph.flush();
+        var pTxtAttr=new java.io.ByteArrayOutputStream();
+        var cpta=com.google.protobuf.CodedOutputStream.newInstance(pTxtAttr);
+        cpta.writeString(1,"Which cover next?"); cpta.flush();
+        var pTxt=new java.io.ByteArrayOutputStream();
+        var cpt=com.google.protobuf.CodedOutputStream.newInstance(pTxt);
+        cpt.writeByteArray(1,pTxtAttr.toByteArray()); cpt.flush();
+        var pObj=new java.io.ByteArrayOutputStream();
+        var cpo=com.google.protobuf.CodedOutputStream.newInstance(pObj);
+        cpo.writeByteArray(3,pHead.toByteArray()); cpo.writeByteArray(4,pTxt.toByteArray()); cpo.flush();
+        var pOpt=new java.io.ByteArrayOutputStream();
+        var cpopt=com.google.protobuf.CodedOutputStream.newInstance(pOpt);
+        cpopt.writeString(1,"Acoustic"); cpopt.flush();
+        var pOptH=new java.io.ByteArrayOutputStream();
+        var cpoh=com.google.protobuf.CodedOutputStream.newInstance(pOptH);
+        cpoh.writeByteArray(1767,pOpt.toByteArray()); cpoh.flush();
+        var pOpts=new java.io.ByteArrayOutputStream();
+        var cpos=com.google.protobuf.CodedOutputStream.newInstance(pOpts);
+        cpos.writeByteArray(1,pOptH.toByteArray()); cpos.flush();
+        var pAtt=new java.io.ByteArrayOutputStream();
+        var cpatt=com.google.protobuf.CodedOutputStream.newInstance(pAtt);
+        cpatt.writeByteArray(1768,pOpts.toByteArray()); cpatt.flush();
+        var pData=new java.io.ByteArrayOutputStream();
+        var cpd=com.google.protobuf.CodedOutputStream.newInstance(pData);
+        cpd.writeByteArray(1,pObj.toByteArray()); cpd.writeByteArray(6,pAtt.toByteArray()); cpd.flush();
+        var pollM=new java.io.ByteArrayOutputStream();
+        var cpm=com.google.protobuf.CodedOutputStream.newInstance(pollM);
+        cpm.writeByteArray(1,pData.toByteArray()); cpm.flush();
+
+        var page=new java.io.ByteArrayOutputStream();
+        var cp=com.google.protobuf.CodedOutputStream.newInstance(page);
+        cp.writeByteArray(463210517,ccm.toByteArray());
+        cp.writeByteArray(48687757,we1.toByteArray());
+        cp.writeByteArray(48687757,we2.toByteArray());
+        cp.writeByteArray(33557531,pollM.toByteArray()); cp.flush();
+
+        var pageObs=FeedObservation.readProtobuf(page.toByteArray(),"browse",false,false);
+        assertNotNull(pageObs);
+        assertEquals("UC1234567890abcdefghij",pageObs.getJSONArray("channels").getJSONObject(0).getString("id"));
+        assertEquals("@akashimyu",pageObs.getJSONArray("channels").getJSONObject(0).getString("handle"));
+        var pl0=pageObs.getJSONArray("playlists").getJSONObject(0);
+        assertEquals("PLprivateUserList123",pl0.getString("playlist_id"));
+        assertEquals(2,pl0.getInt("item_count"));
+        assertEquals("ytmSong0001",pl0.getJSONArray("items").getJSONObject(0).getString("id"));
+        var post0=pageObs.getJSONArray("posts").getJSONObject(0);
+        assertEquals("Which cover next?",post0.getString("text"));
+        assertEquals("Acoustic",post0.getJSONArray("poll_options").getString(0));
     }
 }
