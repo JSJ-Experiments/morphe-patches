@@ -49,10 +49,15 @@ internal fun listeningArchivePatch(screen: BasePreferenceScreen.Screen, block: P
                 "android.permission.ACCESS_FINE_LOCATION",
                 "android.permission.ACCESS_BACKGROUND_LOCATION",
             ).forEach { permission ->
-                if (manifest.elements("uses-permission").none { it.attribute("android:name") == permission }) {
+                val existing = manifest.elements("uses-permission")
+                    .filter { it.attribute("android:name") == permission }
+                    .toList()
+                if (existing.isEmpty()) {
                     manifest.root.appendChild("uses-permission") {
                         setAttribute("android:name", permission)
                     }
+                } else {
+                    existing.forEach { it.removeAttribute("android:maxSdkVersion") }
                 }
             }
         }
