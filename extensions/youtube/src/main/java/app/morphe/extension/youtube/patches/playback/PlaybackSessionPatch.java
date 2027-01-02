@@ -38,6 +38,7 @@ import java.util.function.BooleanSupplier;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.archive.ArchiveSessionSync;
 import app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.NavigationEndpoint;
 import app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Panel;
 import app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.WatchEndpoint;
@@ -64,6 +65,8 @@ public final class PlaybackSessionPatch {
     private static final String RESTORE_CONTEXT = "app.morphe.continue_watching";
     private static final long SAVE_INTERVAL_MS = 5_000;
     private static final long STARTUP_TIMEOUT_MS = 10_000;
+    private static final long REMOTE_PULL_TIMEOUT_MS = 2_500;
+    private static final long RESUME_PULL_COOLDOWN_MS = 15_000;
     private static final long STARTUP_POLL_MS = 250;
     private static final long EXPANDED_PLAY_TIMEOUT_MS = 5_000;
 
@@ -95,13 +98,19 @@ public final class PlaybackSessionPatch {
 
     static final class RestoredWatch {
         final String videoId;
+        @Nullable final String sourceDevice;
         volatile boolean startedPlaying;
         private boolean wasMinimized;
         private boolean playRequested;
         private long playDeadline;
 
         RestoredWatch(String videoId) {
+            this(videoId, null);
+        }
+
+        RestoredWatch(String videoId, @Nullable String sourceDevice) {
             this.videoId = videoId;
+            this.sourceDevice = sourceDevice;
         }
 
         long onPlayerTypeChanged(PlayerType type, long now) {
@@ -134,9 +143,16 @@ public final class PlaybackSessionPatch {
 
     private static final Application.ActivityLifecycleCallbacks LIFECYCLE = new ActivityLifecycleAdapter() {
         @Override public void onActivityResumed(@NonNull Activity activity) {
-            if (activity == owner.get() && checkingStartup && startupDeadline == 0) {
+            if (activity != owner.get()) return;
+            if (checkingStartup && startupDeadline == 0) {
                 startupDeadline = SystemClock.elapsedRealtime() + STARTUP_TIMEOUT_MS;
                 Utils.runOnMainThread(() -> restoreIfReady(activity));
+            } else if (!checkingStartup && restoring == null && restoredWatch == null && syncEnabled()) {
+                long now = SystemClock.elapsedRealtime();
+                if (now - lastResumePullTime >= RESUME_PULL_COOLDOWN_MS) {
+                    lastResumePullTime = now;
+                    Utils.runOnMainThreadDelayed(() -> checkCrossDeviceOnResume(activity), 500L);
+                }
             }
         }
         // The patch requires YouTube 21.30+, which requires Android 10, so this is always called.
@@ -171,6 +187,10 @@ public final class PlaybackSessionPatch {
     @Nullable private static volatile String restoredShort;
     private static boolean initialized;
     private static boolean checkingStartup;
+    private static boolean remotePullStarted;
+    private static boolean remotePullDone = true;
+    private static long remotePullDeadline;
+    private static long lastResumePullTime;
     private static boolean miniplayerTouchReleased;
     private static long startupDeadline;
     private static long lastSaveTime;
@@ -182,6 +202,16 @@ public final class PlaybackSessionPatch {
 
     private static boolean enabled() {
         return isPatchIncluded() && Settings.MINIPLAYER_RESTORE_SESSION.get();
+    }
+
+    private static boolean syncEnabled() {
+        return enabled() && Settings.MINIPLAYER_RESTORE_SESSION_SYNC.get() && ArchiveSessionSync.isConfigured();
+    }
+
+    @Nullable
+    static String restoredSourceDevice() {
+        var watch = restoredWatch;
+        return watch == null ? null : watch.sourceDevice;
     }
 
     public static void initialize(Activity activity, @Nullable Bundle state) {
@@ -212,8 +242,13 @@ public final class PlaybackSessionPatch {
         Intent intent = activity.getIntent();
         if ((firstActivity || state == null) && intent != null && Intent.ACTION_MAIN.equals(intent.getAction())
                 && intent.getData() == null) {
-            checkingStartup = saved != null;
-            Logger.printDebug(() -> checkingStartup ? "Saved playback session found on launch"
+            boolean remoteSync = syncEnabled();
+            checkingStartup = saved != null || remoteSync;
+            remotePullStarted = false;
+            remotePullDone = !remoteSync;
+            remotePullDeadline = 0;
+            Logger.printDebug(() -> checkingStartup ? "Playback session startup check armed (local="
+                    + (saved != null) + ", remoteSync=" + remoteSync + ")"
                     : "No saved playback session on launch");
         }
     }
@@ -278,10 +313,14 @@ public final class PlaybackSessionPatch {
     }
 
     private static void update(@Nullable PlaybackSessionSnapshot snapshot) {
-        if (storage == null || Objects.equals(saved, snapshot)) return;
+        if (storage == null) return;
         if (snapshot == null) {
+            if (saved == null) return;
             storage.delete();
             saved = null;
+            return;
+        }
+        if (snapshot.samePlaybackState(saved) && Objects.equals(snapshot.sourceDevice(), saved.sourceDevice())) {
             return;
         }
         try {
@@ -292,6 +331,109 @@ public final class PlaybackSessionPatch {
         } catch (IOException | JSONException ex) {
             Logger.printException(() -> "Could not save the playback session", ex);
         }
+    }
+
+    private static void pushToArchive(PlaybackSessionSnapshot snapshot, boolean liveTick) {
+        if (!syncEnabled()) return;
+        try {
+            ArchiveSessionSync.pushAsync(
+                    "youtube",
+                    snapshot.account(),
+                    snapshot.videoId(),
+                    snapshot.positionMilliseconds(),
+                    snapshot.kind().name(),
+                    snapshot.playlistId(),
+                    snapshot.queueToJson(),
+                    snapshot.captionsEnabled(),
+                    false,
+                    snapshot.updatedMs() > 0L ? snapshot.updatedMs() : System.currentTimeMillis(),
+                    liveTick,
+                    Settings.MINIPLAYER_RESTORE_SESSION_LIVE.get());
+        } catch (Exception ignored) {}
+    }
+
+    @Nullable
+    private static PlaybackSessionSnapshot snapshotFromRemote(String account, ArchiveSessionSync.RemoteSession r) {
+        try {
+            PlaybackSessionSnapshot.Kind kind;
+            try {
+                kind = PlaybackSessionSnapshot.Kind.valueOf(r.kind());
+            } catch (IllegalArgumentException ignored) {
+                kind = PlaybackSessionSnapshot.Kind.VIDEO;
+            }
+            PlaybackSessionSnapshot.Queue queue = null;
+            if (r.queue() != null) {
+                queue = new PlaybackSessionSnapshot.Queue(
+                        r.queue().videoIds(), r.queue().selectedIndex(),
+                        r.queue().repeatMode(), r.queue().playlistIndex());
+            }
+            String localId = ArchiveSessionSync.localDeviceId();
+            String srcDevice = (!r.deviceId().isEmpty() && r.deviceId().equals(localId))
+                    || r.deviceName().isEmpty() ? null : r.deviceName();
+            return new PlaybackSessionSnapshot(
+                    account, r.videoId(), r.positionMs(), kind, r.playlistId(), false,
+                    queue, r.captionsEnabled(), r.updatedMs(), srcDevice);
+        } catch (Exception ex) {
+            Logger.printDebug(() -> "Ignored invalid remote Continue Watching session: " + ex.getMessage());
+            return null;
+        }
+    }
+
+    private static void startRemotePull(Activity activity, String account) {
+        remotePullStarted = true;
+        remotePullDeadline = SystemClock.elapsedRealtime() + REMOTE_PULL_TIMEOUT_MS;
+        ArchiveSessionSync.pullAsync("youtube", account, remote -> {
+            if (activity != owner.get()) return;
+            remotePullDone = true;
+            if (remote != null) {
+                long localTs = saved != null && account.equals(saved.account()) ? saved.updatedMs() : 0L;
+                if (remote.updatedMs() > localTs) {
+                    if (remote.dismissed()) {
+                        update(null);
+                    } else {
+                        var merged = snapshotFromRemote(account, remote);
+                        if (merged != null) update(merged);
+                    }
+                }
+            }
+            if (checkingStartup) restoreIfReady(activity);
+        });
+    }
+
+    private static void checkCrossDeviceOnResume(Activity activity) {
+        if (!syncEnabled() || activity != owner.get() || !ActivityUtils.isActive(activity)
+                || !activity.hasWindowFocus() || checkingStartup || restoring != null || restoredWatch != null) {
+            return;
+        }
+        String account = currentAccount();
+        if (account == null) return;
+        View watch = watchPlayerView.get();
+        View decor = activity.getWindow().peekDecorView();
+        IBinder watchWindow = watch == null || watch.getWindowVisibility() != View.VISIBLE
+                ? null : watch.getWindowToken();
+        if (startupPlayer(PlayerType.getCurrent(), ShortsPlayerState.isOpen(), watchWindow,
+                decor == null ? null : decor.getWindowToken()) != StartupPlayer.AVAILABLE) {
+            return;
+        }
+        ArchiveSessionSync.pullAsync("youtube", account, remote -> {
+            if (remote == null || remote.dismissed() || !syncEnabled() || activity != owner.get()
+                    || !ActivityUtils.isActive(activity) || !activity.hasWindowFocus()
+                    || checkingStartup || restoring != null || restoredWatch != null) {
+                return;
+            }
+            String localId = ArchiveSessionSync.localDeviceId();
+            if (!localId.isEmpty() && localId.equals(remote.deviceId())) return;
+            long localTs = saved != null && account.equals(saved.account()) ? saved.updatedMs() : 0L;
+            if (remote.updatedMs() <= localTs) return;
+            var merged = snapshotFromRemote(account, remote);
+            if (merged == null || !canRestore(merged)) return;
+            update(merged);
+            checkingStartup = true;
+            remotePullStarted = true;
+            remotePullDone = true;
+            startupDeadline = SystemClock.elapsedRealtime() + STARTUP_TIMEOUT_MS;
+            restoreIfReady(activity);
+        });
     }
 
     private static String describeSession(PlaybackSessionSnapshot snapshot) {
@@ -360,8 +502,12 @@ public final class PlaybackSessionPatch {
                     && (restoringCaptions == null || !videoId.equals(restoringCaptions.videoId()))) {
                 captionsEnabled = captionSource.patch_sessionCaptionsEnabled();
             }
-            update(new PlaybackSessionSnapshot(account, videoId, position, kind,
-                    usesKeptQueue ? "" : playlistId, usesKeptQueue, queue, captionsEnabled));
+            var nextSnapshot = new PlaybackSessionSnapshot(account, videoId, position, kind,
+                    usesKeptQueue ? "" : playlistId, usesKeptQueue, queue, captionsEnabled,
+                    System.currentTimeMillis(), null);
+            boolean videoChanged = saved == null || !videoId.equals(saved.videoId());
+            update(nextSnapshot);
+            pushToArchive(nextSnapshot, !flush && !videoChanged);
         } catch (Exception ex) {
             Logger.printException(() -> "Could not capture playback session", ex);
         }
@@ -399,9 +545,14 @@ public final class PlaybackSessionPatch {
         Activity activity = owner.get();
         if (!enabled() || activity == null || !activity.hasWindowFocus()) return;
         try {
+            String account = currentAccount();
             dismissedVideo = VideoInformation.getVideoId();
             cancelStartup();
             update(null);
+            if (account != null && syncEnabled()) {
+                ArchiveSessionSync.pushAsync("youtube", account, dismissedVideo == null ? "" : dismissedVideo,
+                        0L, "VIDEO", "", null, null, true, System.currentTimeMillis(), false, true);
+            }
         } catch (Exception ex) {
             Logger.printException(() -> "Could not clear the playback session", ex);
         }
@@ -530,19 +681,37 @@ public final class PlaybackSessionPatch {
     private static void restoreIfReady(Activity activity) {
         try {
             if (!checkingStartup || activity != owner.get()) return;
-            var snapshot = saved;
-            if (!enabled() || snapshot == null || !ActivityUtils.isActive(activity)) {
+            if (!enabled() || !ActivityUtils.isActive(activity)) {
                 cancelStartup();
                 return;
             }
             String account = currentAccount();
-            CommandRouter router = CommandRouterPatch.getCommandRouter(activity);
-            boolean focused = activity.hasWindowFocus();
             if (SystemClock.elapsedRealtime() >= startupDeadline) {
                 Logger.printDebug(() -> "Playback session startup timed out");
                 cancelStartup();
                 return;
             }
+            if (account != null && !remotePullDone) {
+                if (!remotePullStarted) {
+                    startRemotePull(activity, account);
+                }
+                if (!remotePullDone && SystemClock.elapsedRealtime() < remotePullDeadline) {
+                    Utils.runOnMainThreadDelayed(() -> restoreIfReady(activity), STARTUP_POLL_MS);
+                    return;
+                }
+                remotePullDone = true;
+            }
+            var snapshot = saved;
+            if (snapshot == null) {
+                if (remotePullDone) {
+                    cancelStartup();
+                } else {
+                    Utils.runOnMainThreadDelayed(() -> restoreIfReady(activity), STARTUP_POLL_MS);
+                }
+                return;
+            }
+            CommandRouter router = CommandRouterPatch.getCommandRouter(activity);
+            boolean focused = activity.hasWindowFocus();
             boolean routerReady = router != null || usesShortsPlayer(snapshot);
             PlayerType type = PlayerType.getCurrent();
             View watch = watchPlayerView.get();
@@ -702,7 +871,7 @@ public final class PlaybackSessionPatch {
         if (snapshot.kind() != PlaybackSessionSnapshot.Kind.LIVE) {
             descriptor.patch_setSessionPosition(snapshot.positionMilliseconds());
         }
-        restoredWatch = new RestoredWatch(snapshot.videoId());
+        restoredWatch = new RestoredWatch(snapshot.videoId(), snapshot.sourceDevice());
         keepMiniplayerControls = true;
         restoringCaptions = snapshot;
         restoring = null;
@@ -782,6 +951,9 @@ public final class PlaybackSessionPatch {
     private static void cancelStartup(boolean preserveMiniplayerControls) {
         if (!preserveMiniplayerControls) keepMiniplayerControls = false;
         checkingStartup = false;
+        remotePullStarted = false;
+        remotePullDone = true;
+        remotePullDeadline = 0;
         startupWaitReason = null;
         restoring = null;
         restoringCaptions = null;

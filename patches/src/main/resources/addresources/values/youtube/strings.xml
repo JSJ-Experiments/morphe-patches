@@ -2018,7 +2018,11 @@ To show the \'Audio Track\' menu, change \'Spoof video streams\' to any client e
     <string name="morphe_miniplayer_not_available_summary">YouTube removed all additional miniplayers. To restore more miniplayer types, then patch YouTube 21.28.208 or older</string>
     <string name="morphe_miniplayer_opacity_title">Overlay opacity</string>
     <string name="morphe_miniplayer_restore_session_title">Continue watching on startup</string>
-    <string name="morphe_miniplayer_restore_session_summary">Saves your playback and queue on this device and opens it paused when YouTube starts</string>
+    <string name="morphe_miniplayer_restore_session_summary">Saves your playback and queue and opens it paused in the miniplayer when YouTube starts</string>
+    <string name="morphe_miniplayer_restore_session_sync_title">Sync Continue watching across devices</string>
+    <string name="morphe_miniplayer_restore_session_sync_summary">Shares your latest video, timestamp, and queue through your archive server so another device can resume where you left off</string>
+    <string name="morphe_miniplayer_restore_session_live_title">Live playback position updates</string>
+    <string name="morphe_miniplayer_restore_session_live_summary">Sends lightweight playback position updates every 15 seconds while playing (in addition to pause and exit) for fresher cross-device resume</string>
     <string name="morphe_miniplayer_snap_to_sides_title">Snap to nearest side</string>
     <string name="morphe_miniplayer_snap_to_sides_summary">Keeps the miniplayer at the height it was dropped and snaps only to the left or right edge, instead of the nearest corner</string>
     <string name="morphe_miniplayer_swipe_up_expand_title">Expand with swipe up</string>

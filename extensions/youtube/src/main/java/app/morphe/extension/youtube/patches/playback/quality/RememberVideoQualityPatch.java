@@ -999,6 +999,7 @@ public class RememberVideoQualityPatch {
     public static void userChangedQuality(int videoResolution) {
         Utils.verifyOnMainThread();
         Logger.printDebug(() -> "User changed quality to: " + videoResolution);
+        app.morphe.extension.youtube.patches.ArchiveHook.onUserQualitySelected(videoResolution);
         setUserSelectedQuality(videoResolution, false);
 
         if (shouldRememberVideoQuality()) {

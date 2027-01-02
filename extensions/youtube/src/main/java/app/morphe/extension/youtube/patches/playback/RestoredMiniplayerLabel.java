@@ -69,9 +69,12 @@ public final class RestoredMiniplayerLabel implements ViewTreeObserver.OnPreDraw
 
     /**
      * The label of the native startup miniplayer of YouTube Premium, translated by YouTube.
+     * Appends the source device name when restored from another device via archive sync.
      */
     public static String resumeLabel() {
-        return ResourceUtils.getString(RESUME_LABEL_ID);
+        String base = ResourceUtils.getString(RESUME_LABEL_ID);
+        String source = PlaybackSessionPatch.restoredSourceDevice();
+        return source != null && !source.isEmpty() ? base + " · " + source : base;
     }
 
     public static void setBadge(TextView label, boolean visible) {

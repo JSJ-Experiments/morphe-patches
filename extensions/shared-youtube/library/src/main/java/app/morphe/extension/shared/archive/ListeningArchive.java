@@ -611,6 +611,34 @@ public final class ListeningArchive {
         return new Guard(AuthUtils.getAccountEpoch(), profileEpoch, generation.get());
     }
 
+    /** Records a player Auto/ABR or manual video quality change with passive network context. */
+    public static void recordVideoQuality(String videoId, int resolution, @Nullable String label,
+                                          String mode, boolean isAuto, long positionMs) {
+        if (!recording() || !AudioSegmentStore.isSafeVideoId(videoId)) return;
+        Guard guard = guard();
+        if (!guard.valid()) return;
+        try {
+            org.json.JSONObject json = new org.json.JSONObject()
+                    .put("resolution", resolution)
+                    .put("mode", mode)
+                    .put("is_auto", isAuto);
+            if (label != null && !label.isEmpty()) json.put("label", ArchiveText.clean(label, 64));
+            if (positionMs >= 0L) json.put("position_ms", positionMs);
+            StreamNetwork.Snapshot net = StreamNetwork.snapshot();
+            if (net != null) {
+                if (net.transport() != null && !net.transport().isEmpty()) json.put("transport", net.transport());
+                json.put("vpn", net.vpn());
+                if (SharedYouTubeSettings.ARCHIVE_NETWORK_NAMES.get() && net.ssid() != null && !net.ssid().isEmpty()) {
+                    json.put("ssid", net.ssid());
+                }
+                if (SharedYouTubeSettings.ARCHIVE_LOCATION.get() && net.bssid() != null && !net.bssid().isEmpty()) {
+                    json.put("bssid", net.bssid());
+                }
+            }
+            recordEvent(guard, "video_quality_changed", videoId, json.toString());
+        } catch (Exception ignored) {}
+    }
+
     public static void recordEvent(String kind, @Nullable String videoId, @Nullable String payload) {
         if (!enabled()) return;
         recordEvent(guard(),kind,videoId,payload);

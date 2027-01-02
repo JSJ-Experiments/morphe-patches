@@ -23,7 +23,8 @@ import app.morphe.extension.shared.patches.BaseVideoInformation;
 /** The last eligible player session for one YouTube account on this device. */
 public record PlaybackSessionSnapshot(String account, String videoId, long positionMilliseconds, Kind kind,
                                       String playlistId, boolean usesKeptQueue, @Nullable Queue queue,
-                                      @Nullable Boolean captionsEnabled) {
+                                      @Nullable Boolean captionsEnabled, long updatedMs,
+                                      @Nullable String sourceDevice) {
     private static final int VERSION = 1;
     private static final int MAX_QUEUE_ITEMS = 5000;
 
@@ -106,8 +107,26 @@ public record PlaybackSessionSnapshot(String account, String videoId, long posit
     }
 
     public PlaybackSessionSnapshot(String account, String videoId, long positionMilliseconds, Kind kind,
+                                   String playlistId, boolean usesKeptQueue, @Nullable Queue queue,
+                                   @Nullable Boolean captionsEnabled) {
+        this(account, videoId, positionMilliseconds, kind, playlistId, usesKeptQueue, queue, captionsEnabled, 0L, null);
+    }
+
+    public PlaybackSessionSnapshot(String account, String videoId, long positionMilliseconds, Kind kind,
                                    String playlistId, boolean usesKeptQueue, @Nullable Queue queue) {
-        this(account, videoId, positionMilliseconds, kind, playlistId, usesKeptQueue, queue, null);
+        this(account, videoId, positionMilliseconds, kind, playlistId, usesKeptQueue, queue, null, 0L, null);
+    }
+
+    boolean samePlaybackState(@Nullable PlaybackSessionSnapshot other) {
+        return other != null
+                && account.equals(other.account)
+                && videoId.equals(other.videoId)
+                && positionMilliseconds == other.positionMilliseconds
+                && kind == other.kind
+                && playlistId.equals(other.playlistId)
+                && usesKeptQueue == other.usesKeptQueue
+                && Objects.equals(queue, other.queue)
+                && Objects.equals(captionsEnabled, other.captionsEnabled);
     }
 
     @Nullable
@@ -148,10 +167,23 @@ public record PlaybackSessionSnapshot(String account, String videoId, long posit
                     savedQueue.has("repeat") ? savedQueue.getInt("repeat") : null,
                     savedQueue.has("playlistIndex") ? savedQueue.getInt("playlistIndex") : null);
         }
+        String src = data.optString("sourceDevice", "");
         return new PlaybackSessionSnapshot(data.getString("account"), data.getString("video"),
                 data.getLong("position"), Kind.valueOf(data.getString("kind")), data.getString("playlist"),
                 data.optBoolean("keptQueue"), queue,
-                data.opt("captions") instanceof Boolean enabled ? enabled : null);
+                data.opt("captions") instanceof Boolean enabled ? enabled : null,
+                Math.max(0L, data.optLong("updatedMs", 0L)),
+                src.isEmpty() ? null : src);
+    }
+
+    @Nullable
+    JSONObject queueToJson() throws JSONException {
+        if (queue == null) return null;
+        return new JSONObject()
+                .put("videos", new JSONArray(queue.videoIds()))
+                .put("selected", queue.selectedIndex())
+                .put("repeat", queue.nativeRepeatMode())
+                .put("playlistIndex", queue.playlistIndex());
     }
 
     String toJson() throws JSONException {
@@ -164,13 +196,10 @@ public record PlaybackSessionSnapshot(String account, String videoId, long posit
                 .put("playlist", playlistId)
                 .put("keptQueue", usesKeptQueue)
                 .put("captions", captionsEnabled);
-        if (queue != null) {
-            data.put("queue", new JSONObject()
-                    .put("videos", new JSONArray(queue.videoIds()))
-                    .put("selected", queue.selectedIndex())
-                    .put("repeat", queue.nativeRepeatMode())
-                    .put("playlistIndex", queue.playlistIndex()));
-        }
+        if (updatedMs > 0L) data.put("updatedMs", updatedMs);
+        if (sourceDevice != null && !sourceDevice.isEmpty()) data.put("sourceDevice", sourceDevice);
+        JSONObject q = queueToJson();
+        if (q != null) data.put("queue", q);
         return data.toString();
     }
 }
