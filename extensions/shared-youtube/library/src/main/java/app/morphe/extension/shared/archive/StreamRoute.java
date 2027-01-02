@@ -9,6 +9,8 @@ import org.json.JSONObject;
 import java.net.HttpURLConnection;
 import java.net.Proxy;
 import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -38,15 +40,22 @@ final class StreamRoute {
                 try {
                     if (!valid.getAsBoolean()) return;
                     String secret = SharedYouTubeSettings.ARCHIVE_PROXY_SECRET.get();
-                    long deadline = SystemClock.elapsedRealtime() + 250;
-                    JSONObject route = match(get(base, "/connections", secret, deadline), edge);
+                    long deadline = SystemClock.elapsedRealtime() + 400;
+                    JSONObject route = match(get(base, "/connections", secret, deadline, 512 * 1024), edge);
                     if (route == null) return;
                     try {
                         if (!valid.getAsBoolean()) return;
-                        String mode = get(base, "/configs", secret, deadline).optString("mode");
+                        String mode = get(base, "/configs", secret, deadline, 64 * 1024).optString("mode");
                         if ("direct".equals(mode) || "global".equals(mode) || "rule".equals(mode)) route.put("mode", mode);
                         if (!valid.getAsBoolean()) return;
-                        addDelay(route, get(base, "/proxies", secret, deadline));
+                        JSONArray chain = route.optJSONArray("chain");
+                        if (chain != null && chain.length() > 0) {
+                            String node = chain.getString(0);
+                            if (!"DIRECT".equalsIgnoreCase(node) && !"REJECT".equalsIgnoreCase(node)) {
+                                String encoded = URLEncoder.encode(node, StandardCharsets.UTF_8.name()).replace("+", "%20");
+                                addDelay(route, get(base, "/proxies/" + encoded, secret, deadline, 64 * 1024));
+                            }
+                        }
                     } catch (Exception ignored) { } // Partial controller data is still useful.
                     if (valid.getAsBoolean() && base.equals(endpoint(SharedYouTubeSettings.ARCHIVE_PROXY_URL.get().trim()))) {
                         publish.accept(route);
@@ -63,7 +72,7 @@ final class StreamRoute {
         }
     }
 
-    private static JSONObject get(String base, String path, String secret, long deadline) throws Exception {
+    private static JSONObject get(String base, String path, String secret, long deadline, int maxBytes) throws Exception {
         int remaining = (int) (deadline - SystemClock.elapsedRealtime());
         if (remaining <= 0) throw new java.net.SocketTimeoutException();
         HttpURLConnection c = (HttpURLConnection) new URL(base + path).openConnection(Proxy.NO_PROXY);
@@ -75,7 +84,7 @@ final class StreamRoute {
             if (!secret.isEmpty()) c.setRequestProperty("Authorization", "Bearer " + secret);
             if (c.getResponseCode() != 200) throw new java.io.IOException();
             try (var in = c.getInputStream()) {
-                String body = StreamUtils.readText(in, 256 * 1024);
+                String body = StreamUtils.readText(in, maxBytes);
                 if (SystemClock.elapsedRealtime() > deadline) throw new java.net.SocketTimeoutException();
                 return new JSONObject(body);
             }
@@ -87,36 +96,62 @@ final class StreamRoute {
     static JSONObject match(JSONObject response, String edge) throws JSONException {
         JSONArray rows = response.getJSONArray("connections");
         JSONObject result = null;
+        String firstChain = null;
+        int matches = 0;
         for (int i = 0; i < rows.length(); i++) {
             JSONObject row = rows.optJSONObject(i);
             JSONObject m = row == null ? null : row.optJSONObject("metadata");
             if (m == null || !edge.equalsIgnoreCase(m.optString("host"))) continue;
-            if (result != null) return null; // Cannot disambiguate simultaneous sockets.
-            result = new JSONObject();
-            String network = m.optString("network");
-            if ("tcp".equals(network) || "udp".equals(network)) result.put("network", network);
-            String ip = m.optString("destinationIP");
-            if (ip.matches("[0-9a-fA-F:.]{2,45}")) result.put("destination_ip", ip);
-            String rule = row.optString("rule");
-            if (rule.matches("[A-Za-z0-9_-]{1,48}")) result.put("rule", rule);
             JSONArray chains = row.optJSONArray("chains");
+            JSONArray names = null;
             if (chains != null && chains.length() <= 8) {
-                JSONArray names = new JSONArray();
+                names = new JSONArray();
                 for (int j = 0; j < chains.length(); j++) {
                     String name = chains.getString(j);
                     if (name.length() > 64 || name.contains("://")) return null;
                     names.put(name);
                 }
-                result.put("chain", names);
+            }
+            String chainKey = names == null ? "" : names.toString();
+            String network = m.optString("network");
+            if (!"tcp".equals(network) && !"udp".equals(network)) network = null;
+            String ip = m.optString("destinationIP");
+            if (!ip.matches("[0-9a-fA-F:.]{2,45}")) ip = null;
+            String rule = row.optString("rule");
+            if (!rule.matches("[A-Za-z0-9_-]{1,48}")) rule = null;
+
+            matches++;
+            if (result == null) {
+                result = new JSONObject();
+                firstChain = chainKey;
+                if (network != null) result.put("network", network);
+                if (ip != null) result.put("destination_ip", ip);
+                if (rule != null) result.put("rule", rule);
+                if (names != null) result.put("chain", names);
+            } else {
+                // Parallel sockets to the same CDN edge (e.g. QUIC + TCP) are common;
+                // keep the route when all active sockets share the same proxy chain.
+                if (!chainKey.equals(firstChain)) return null;
+                result.put("multiple_sockets", true);
+                if (!java.util.Objects.equals(network, result.optString("network", null))) result.remove("network");
+                if (!java.util.Objects.equals(ip, result.optString("destination_ip", null))) result.remove("destination_ip");
+                if (!java.util.Objects.equals(rule, result.optString("rule", null))) result.remove("rule");
             }
         }
-        return result;
+        return matches > 0 ? result : null;
     }
 
     static void addDelay(JSONObject route, JSONObject response) throws JSONException {
-        String node = route.getJSONArray("chain").getString(0);
-        JSONArray history = response.getJSONObject("proxies").getJSONObject(node).getJSONArray("history");
-        if (history.length() == 0) return;
+        JSONArray history = response.optJSONArray("history");
+        if (history == null) {
+            JSONArray chain = route.optJSONArray("chain");
+            if (chain == null || chain.length() == 0) return;
+            String node = chain.getString(0);
+            JSONObject proxies = response.optJSONObject("proxies");
+            JSONObject proxy = proxies == null ? null : proxies.optJSONObject(node);
+            history = proxy == null ? null : proxy.optJSONArray("history");
+        }
+        if (history == null || history.length() == 0) return;
         int delay = history.getJSONObject(history.length() - 1).optInt("delay", 0);
         if (delay > 0) route.put("cached_delay_ms", delay);
     }

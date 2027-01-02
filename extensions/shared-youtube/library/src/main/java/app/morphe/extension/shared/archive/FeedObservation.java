@@ -1,9 +1,16 @@
 package app.morphe.extension.shared.archive;
 
+import com.google.protobuf.CodedInputStream;
+import com.google.protobuf.WireFormat;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Allowlisted display data only. Fetched cards are not visibility or click evidence. */
 final class FeedObservation {
@@ -85,6 +92,67 @@ final class FeedObservation {
         if (capture.predictions.length()>0) out.put("predictions",capture.predictions);
         if (capture.notices.length()>0) out.put("notices",capture.notices);
         return out.length()==2?null:out;
+    }
+
+    private static final Pattern PUBLIC_THUMB=Pattern.compile(
+            "^https://i\\.ytimg\\.com(/vi(?:_webp)?/([A-Za-z0-9_-]{11})/[A-Za-z0-9_-]+\\.(?:jpg|webp))(?:\\?.*)?$");
+    private static final byte[] THUMB_PREFIX="https://i.ytimg.com/vi".getBytes(StandardCharsets.US_ASCII);
+
+    /**
+     * Strictly allowlisted protobuf wire scan for native Android InnerTube responses.
+     * Only canonical public i.ytimg.com video thumbnails (query stripped) and their 11-char video IDs leave memory.
+     */
+    static JSONObject readProtobuf(byte[] raw,String endpoint,boolean search) throws Exception {
+        if (raw==null || raw.length==0 || (!search && privateSearch(endpoint))) return null;
+        var seen=new LinkedHashMap<String,String>();
+        int[] budget={12000};
+        scanProto(raw,0,raw.length,0,budget,seen);
+        if (seen.isEmpty()) return null;
+        JSONArray items=new JSONArray(), cards=new JSONArray();
+        int rank=0;
+        for (var e:seen.entrySet()) {
+            rank++;
+            items.put(e.getKey());
+            cards.put(new JSONObject().put("id",e.getKey()).put("rank",rank).put("thumbnail",e.getValue()));
+        }
+        return new JSONObject().put("source",endpoint).put("evidence","fetched").put("format","protobuf")
+                .put("items",items).put("cards",cards);
+    }
+
+    private static boolean hasPrefix(byte[] raw,int off,int len) {
+        if (len<THUMB_PREFIX.length) return false;
+        for (int i=0;i<THUMB_PREFIX.length;i++) if (raw[off+i]!=THUMB_PREFIX[i]) return false;
+        return true;
+    }
+
+    private static void scanProto(byte[] raw,int off,int len,int depth,int[] budget,LinkedHashMap<String,String> seen) {
+        if (depth>24 || budget[0]<=0 || seen.size()>=80 || len<=0) return;
+        CodedInputStream in=CodedInputStream.newInstance(raw,off,len);
+        try {
+            while (!in.isAtEnd() && budget[0]>0 && seen.size()<80) {
+                int tag=in.readTag();
+                if (tag==0) break;
+                budget[0]--;
+                int wire=WireFormat.getTagWireType(tag);
+                if (wire==WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                    int size=in.readRawVarint32();
+                    if (size<0 || size>len-in.getTotalBytesRead()) break;
+                    int pos=off+in.getTotalBytesRead();
+                    in.skipRawBytes(size);
+                    if (size>=THUMB_PREFIX.length && size<=512 && hasPrefix(raw,pos,size)) {
+                        String text=new String(raw,pos,size,StandardCharsets.UTF_8);
+                        Matcher m=PUBLIC_THUMB.matcher(text);
+                        if (m.matches()) seen.putIfAbsent(m.group(2),m.group(1));
+                    } else if (size>=4 && size<=512*1024 && depth<24) {
+                        scanProto(raw,pos,size,depth+1,budget,seen);
+                    }
+                } else {
+                    if (!in.skipField(tag)) break;
+                }
+            }
+        } catch (java.io.IOException ignored) {
+            // Opaque binary bytes inside length-delimited fields are expected; ignore cleanly.
+        }
     }
 
     private String label(JSONObject r,String key,int limit) {

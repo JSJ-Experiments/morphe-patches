@@ -675,7 +675,7 @@ The ID of the video you watch is sent to the Return YouTube Dislike API, and you
     <string name="morphe_archive_comments_title">Archive comments</string>
     <string name="morphe_archive_comments_summary">Include loaded comment and reply text in history and server sync</string>
     <string name="morphe_archive_proxy_url_title">Local Clash or Mihomo controller</string>
-    <string name="morphe_archive_proxy_url_summary">Leave blank to disable. Use http://127.0.0.1:9090 to archive matching media routes, destination IPs and cached delay.</string>
+    <string name="morphe_archive_proxy_url_summary">Defaults to http://127.0.0.1:9090 (silent no-op if unreachable). Leave blank to disable.</string>
     <string name="morphe_archive_proxy_secret_title">Local controller secret</string>
     <string name="morphe_archive_proxy_secret_summary">Optional. Controller settings are excluded from settings sync.</string>
     <string name="morphe_archive_server_url_title">Server URL</string>

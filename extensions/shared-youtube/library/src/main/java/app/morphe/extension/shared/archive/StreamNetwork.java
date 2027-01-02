@@ -23,7 +23,16 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
     private final ConnectivityManager manager;
     private volatile boolean active = true;
 
-    private StreamNetwork(ConnectivityManager manager) { this.manager = manager; }
+    private StreamNetwork(ConnectivityManager manager) {
+        super();
+        this.manager = manager;
+    }
+
+    @androidx.annotation.RequiresApi(31)
+    private StreamNetwork(ConnectivityManager manager, int flags) {
+        super(flags);
+        this.manager = manager;
+    }
 
     private boolean assetNetwork;
     private Network previous;
@@ -53,7 +62,9 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
         try {
             ConnectivityManager manager = Utils.getContext().getSystemService(ConnectivityManager.class);
             if (manager == null) return;
-            StreamNetwork observer = new StreamNetwork(manager);
+            StreamNetwork observer = Build.VERSION.SDK_INT >= 31
+                    ? new StreamNetwork(manager, FLAG_INCLUDE_LOCATION_INFO)
+                    : new StreamNetwork(manager);
             manager.registerDefaultNetworkCallback(observer);
             registered = observer;
         } catch (RuntimeException ignored) {

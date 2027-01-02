@@ -106,4 +106,33 @@ public class FeedObservationTest {
         assertEquals(1,obs.getInt("processed"));
         assertEquals("Video removed from Watch history",obs.getJSONArray("notices").getJSONObject(0).getString("label"));
     }
+
+    @Test public void protobufFeedScanExtractsPublicCardsWithoutLeakingSecrets() throws Exception {
+        var inner=new java.io.ByteArrayOutputStream();
+        var c1=com.google.protobuf.CodedOutputStream.newInstance(inner);
+        c1.writeString(1,"https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg?sqp=SECRET&rs=TOKEN");
+        c1.writeString(2,"visitorData=SECRET");
+        c1.writeString(3,"https://i.ytimg.com/vi/abcdefghijk/mqdefault.jpg?sqp=DUP");
+        c1.writeString(4,"https://i.ytimg.com/vi_webp/1234567890_/sddefault.webp?sig=SECRET");
+        c1.writeString(5,"https://evil.example/vi/zzzzzzzzzzz/hq.jpg");
+        c1.flush();
+        var outer=new java.io.ByteArrayOutputStream();
+        var c2=com.google.protobuf.CodedOutputStream.newInstance(outer);
+        c2.writeByteArray(9,inner.toByteArray());
+        c2.flush();
+        byte[] wire=outer.toByteArray();
+
+        assertNull(FeedObservation.readProtobuf(wire,"search",false));
+        var obs=FeedObservation.readProtobuf(wire,"browse",false);
+        assertNotNull(obs);
+        assertEquals("protobuf",obs.getString("format"));
+        assertEquals("fetched",obs.getString("evidence"));
+        assertFalse(obs.toString().contains("SECRET"));
+        assertFalse(obs.toString().contains("TOKEN"));
+        assertEquals(2,obs.getJSONArray("items").length());
+        assertEquals("abcdefghijk",obs.getJSONArray("items").getString(0));
+        assertEquals("1234567890_",obs.getJSONArray("items").getString(1));
+        assertEquals("/vi/abcdefghijk/hqdefault.jpg",obs.getJSONArray("cards").getJSONObject(0).getString("thumbnail"));
+        assertEquals("/vi_webp/1234567890_/sddefault.webp",obs.getJSONArray("cards").getJSONObject(1).getString("thumbnail"));
+    }
 }

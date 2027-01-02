@@ -110,8 +110,10 @@ public final class ArchiveResponse extends UrlRequest.Callback {
                 else if (count>0) {
                     if (bytes==null) {
                         byte first=data.get(start);
-                        if (first!='{' && first!='[' && first!='<' && !"player".equals(kind)
-                                && !"browse/edit_playlist".equals(kind)) skipped=true;
+                        boolean allowProto="player".equals(kind) || "browse/edit_playlist".equals(kind)
+                                || "browse".equals(kind) || "next".equals(kind) || "search".equals(kind)
+                                || "get_queue".equals(kind) || "reel/reel_watch_sequence".equals(kind);
+                        if (first!='{' && first!='[' && first!='<' && !allowProto) skipped=true;
                         else if (active.incrementAndGet()>4) {
                             active.decrementAndGet();
                             skipped=true;
@@ -231,9 +233,15 @@ public final class ArchiveResponse extends UrlRequest.Callback {
                 String metadata=ArchiveText.metadata(obj,id).put("source","player_response").toString();
                 ListeningArchive.execute(false,db->TextArchive.passive(db,scope,id,metadata,null,null));
             } else {
-                Object root=data.startsWith("[")?new org.json.JSONArray(data):new JSONObject(data);
-                JSONObject summary=FeedObservation.read(root,kind,search && SharedYouTubeSettings.ARCHIVE_SEARCHES.get(),
-                        comments && SharedYouTubeSettings.ARCHIVE_COMMENTS.get());
+                boolean allowSearch=search && SharedYouTubeSettings.ARCHIVE_SEARCHES.get();
+                boolean allowComments=comments && SharedYouTubeSettings.ARCHIVE_COMMENTS.get();
+                JSONObject summary;
+                if (raw[0]=='{' || raw[0]=='[') {
+                    Object root=data.startsWith("[")?new org.json.JSONArray(data):new JSONObject(data);
+                    summary=FeedObservation.read(root,kind,allowSearch,allowComments);
+                } else {
+                    summary=FeedObservation.readProtobuf(raw,kind,allowSearch);
+                }
                 if (!scope.valid() || summary==null) return;
                 String body=summary.toString();
                 if (body.length()>60000) return;

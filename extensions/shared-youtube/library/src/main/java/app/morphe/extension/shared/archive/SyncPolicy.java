@@ -202,7 +202,10 @@ final class SyncPolicy {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
                     && caps.getTransportInfo() instanceof WifiInfo info) {
-                return info.getSSID();
+                String ssid = info.getSSID();
+                if (ssid != null && !ssid.isEmpty() && !"<unknown ssid>".equalsIgnoreCase(ssid)) {
+                    return ssid;
+                }
             }
             WifiManager wm = context.getApplicationContext().getSystemService(WifiManager.class);
             if (wm != null) {

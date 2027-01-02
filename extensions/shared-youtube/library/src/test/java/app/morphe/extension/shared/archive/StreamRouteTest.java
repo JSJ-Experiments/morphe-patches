@@ -29,7 +29,26 @@ public class StreamRouteTest {
         assertEquals("udp", route.getString("network"));
         assertEquals("2001:db8::1", route.getString("destination_ip"));
         assertFalse(route.toString().contains("private"));
-        rows.put(row);
+        // Single-proxy endpoint payload (/proxies/<node>) also supplies delay
+        JSONObject singleRoute = StreamRoute.match(response, host);
+        StreamRoute.addDelay(singleRoute, new JSONObject().put("history",
+                new JSONArray().put(new JSONObject().put("delay", 19))));
+        assertEquals(19, singleRoute.getInt("cached_delay_ms"));
+        // Parallel sockets sharing the same proxy chain retain the route (dropping differing network)
+        JSONObject tcpRow = new JSONObject().put("metadata", new JSONObject().put("host", host)
+                .put("destinationIP", "2001:db8::1").put("network", "tcp"))
+                .put("chains", new JSONArray().put("node")).put("rule", "DomainSuffix");
+        rows.put(tcpRow);
+        JSONObject merged = StreamRoute.match(response, host);
+        assertNotNull(merged);
+        assertTrue(merged.getBoolean("multiple_sockets"));
+        assertEquals("node", merged.getJSONArray("chain").getString(0));
+        assertFalse(merged.has("network"));
+        // Conflicting proxy chains on the same edge remain ambiguous and return null
+        JSONObject otherProxy = new JSONObject().put("metadata", new JSONObject().put("host", host)
+                .put("destinationIP", "2001:db8::2").put("network", "tcp"))
+                .put("chains", new JSONArray().put("other-node")).put("rule", "DomainSuffix");
+        rows.put(otherProxy);
         assertNull(StreamRoute.match(response, host));
     }
 }
