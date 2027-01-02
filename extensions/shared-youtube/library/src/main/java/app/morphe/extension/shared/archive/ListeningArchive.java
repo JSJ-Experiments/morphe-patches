@@ -71,7 +71,7 @@ public final class ListeningArchive {
     private static long duration;
     private static Metadata metadata;
     private static String lastPlaylist, lastChannel, lastSessionMeta;
-    private static boolean lastLive;
+    private static boolean lastLive, lastShort;
     private static final AtomicLong generation = new AtomicLong();
     private static final AtomicBoolean lifecycleRegistered = new AtomicBoolean();
     private static final AtomicInteger startedActivities = new AtomicInteger();
@@ -419,12 +419,17 @@ public final class ListeningArchive {
 
     /** Pass the front player's IDs only after actual progress, never a pending preload. */
     public static synchronized void playerDetails(String video,String channel,String playlist,boolean live) {
+        playerDetails(video, channel, playlist, live, false);
+    }
+
+    public static synchronized void playerDetails(String video,String channel,String playlist,boolean live,boolean isShort) {
         if (!video.equals(current) || !ranges.heardCurrentPlay() || !enabled()) return;
         if (java.util.Objects.equals(lastPlaylist,playlist) && java.util.Objects.equals(lastChannel,channel)
-                && live==lastLive) return;
+                && live==lastLive && isShort==lastShort) return;
         lastPlaylist=playlist;
         lastChannel=channel;
         lastLive=live;
+        lastShort=isShort;
         var guard=guard();
         execute(false,store->{
             if (!guard.valid()) return;
@@ -432,6 +437,7 @@ public final class ListeningArchive {
             if (channel!=null && channel.matches("[a-zA-Z0-9_-]{1,64}")) m.put("channelId",channel);
             if (playlist!=null && playlist.matches("[a-zA-Z0-9_-]{1,128}")) m.put("playlist_id",playlist);
             if (live) m.put("isLive",true);
+            if (isShort) m.put("is_short",true);
             if (m.length()>1) details(store,guard,video,m);
         });
     }
@@ -553,6 +559,7 @@ public final class ListeningArchive {
         if (!video.equals(current)) {
             if (!current.isEmpty()) health.reset();
             lastPlaylist = lastChannel = lastSessionMeta = null;
+            lastLive = lastShort = false;
             current = video;
             duration = 0;
             title = artist = "";

@@ -377,20 +377,23 @@ public final class NativeCaptionFormatting {
         return Color.WHITE;
     }
 
+    private static boolean hasTextOutline(@Nullable CharSequence text, int start, int end) {
+        if (!(text instanceof Spanned spans) || start >= end) return false;
+        return spans.getSpans(start, end, CaptionAppearanceStyle.OutlineSpan.class).length > 0
+                || spans.getSpans(start, end, DeferredLegacyOutline.class).length > 0;
+    }
+
     private static int finalizeBackground(int color, @Nullable CharSequence text, int start, int end) {
         int result = CaptionAppearanceStyle.capOpacity(color, Settings.CAPTION_MAX_BG_OPACITY.get());
-        if (Settings.CAPTION_PROTECT_CONTRAST.get()) {
+        if (Settings.CAPTION_PROTECT_CONTRAST.get() && !hasTextOutline(text, start, end)) {
             result = CaptionAppearanceStyle.ensureReadableBackground(result, foregroundHint(text, start, end));
         }
         return result;
     }
 
-    private static int finalizeWindowBackground(int color) {
-        int result = CaptionAppearanceStyle.capOpacity(color, Settings.CAPTION_MAX_BG_OPACITY.get());
-        if (Settings.CAPTION_PROTECT_CONTRAST.get()) {
-            result = CaptionAppearanceStyle.ensureReadableBackground(result, Color.WHITE);
-        }
-        return result;
+    private static int finalizeWindowBackground(int color, @Nullable Object cue) {
+        CharSequence full = cue instanceof StableCaptionBlocks.Cue sc ? sc.patch_getOriginalCaptionFull() : null;
+        return finalizeBackground(color, full, 0, full == null ? 0 : full.length());
     }
 
     public static int resolveAlternateLineBackground(int userColor, @Nullable Object cue) {
@@ -1419,7 +1422,7 @@ public final class NativeCaptionFormatting {
             }
             final int rawFill = style == null ? appearance.windowColor(userColor)
                     : resolveWindowFill(style, userColor, appearance);
-            final int fill = finalizeWindowBackground(rawFill);
+            final int fill = finalizeWindowBackground(rawFill, window.patch_getStyledCue());
             final int border = style != null && style.border == 1 ? 0xFF000000 | (style.borderColor == null ? 0xFFFFFF : style.borderColor) : 0;
             if (!override && !capped && Color.alpha(fill) == 0 && border == 0 && userColor == 0) return false;
             if (view.getBackground() instanceof AuthorWindowBackground current) {
