@@ -247,7 +247,11 @@ internal fun spoofVideoStreamsPatch(
                     smali = """
                         invoke-static { }, $EXTENSION_CLASS->isSpoofingEnabled()Z
                         move-result v0
-                        if-eqz v0, :disabled
+                        if-nez v0, :spoof_enabled
+                        invoke-static { p2 }, Lapp/morphe/extension/shared/archive/ArchiveResponse;->nativePlayer(Ljava/lang/Object;)V
+                        return-void
+
+                        :spoof_enabled
     
                         # Get video ID.
                         iget-object v2, p1, $videoDetailsClass->c:Ljava/lang/String;

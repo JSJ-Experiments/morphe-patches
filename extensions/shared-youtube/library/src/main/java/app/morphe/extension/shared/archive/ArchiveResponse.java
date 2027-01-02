@@ -147,6 +147,33 @@ public final class ArchiveResponse extends UrlRequest.Callback {
         } finally { target.onSucceeded(r,i); }
     }
 
+    /** With ordinary playback the app doesn't need the offline check. Do no
+     * serialization on the player thread and never pin the app's response graph. */
+    public static void nativePlayer(Object value) {
+        try {
+            if (!(value instanceof com.google.protobuf.MessageLite message) || !ListeningArchive.enabled()) return;
+            var guard=ListeningArchive.guard();
+            if (!guard.valid()) return;
+            var ref=new java.lang.ref.WeakReference<>(message);
+            worker.execute(()->{
+                try {
+                    var source=ref.get();
+                    if (source==null || !guard.valid() || source.getSerializedSize()>MAX) return;
+                    parseNative(guard,null,source.toByteArray());
+                } catch (Exception | LinkageError ignored) { ListeningArchive.dropped.incrementAndGet(); }
+            });
+        } catch (RuntimeException | LinkageError ignored) {}
+    }
+
+    private static void parseNative(ListeningArchive.Guard guard,String expected,byte[] raw) throws Exception {
+        if (!guard.valid()) return;
+        var scope=new TextArchive.Scope(ListeningArchive.historyAccount(),guard.owner(),guard.profile(),guard.generation());
+        if (!scope.valid() || scope.account().isEmpty()) return;
+        var player=app.morphe.extension.shared.innertube.PlayerResponseOuterClass.PlayerResponse.parseFrom(raw);
+        if (expected==null || expected.equals(player.getVideoDetails().getVideoId()))
+            PlayerObservation.accept(guard,scope,player);
+    }
+
     /** Reuse the immutable serialization already made by the app’s offline check. */
     public static void playerBytes(String video,byte[] raw) {
         try {
@@ -154,13 +181,8 @@ public final class ArchiveResponse extends UrlRequest.Callback {
             var guard=ListeningArchive.guard();
             if (!guard.valid()) return;
             worker.execute(()->{
-                try {
-                    if (!guard.valid()) return;
-                    var scope=new TextArchive.Scope(ListeningArchive.historyAccount(),guard.owner(),guard.profile(),guard.generation());
-                    var player=app.morphe.extension.shared.innertube.PlayerResponseOuterClass.PlayerResponse.parseFrom(raw);
-                    if (video.equals(player.getVideoDetails().getVideoId()) && !scope.account().isEmpty())
-                        PlayerObservation.accept(guard,scope,player);
-                } catch (Exception ignored) { ListeningArchive.dropped.incrementAndGet(); }
+                try { parseNative(guard,video,raw); }
+                catch (Exception | LinkageError ignored) { ListeningArchive.dropped.incrementAndGet(); }
             });
         } catch (RuntimeException | LinkageError ignored) {}
     }

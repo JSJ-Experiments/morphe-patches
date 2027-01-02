@@ -15,6 +15,34 @@ import java.util.List;
 import static org.junit.Assert.*;
 
 public class UmpAudioTapTest {
+    @Test public void cronetCallbackUsesOriginalPositionAndActualByteCount() throws Exception {
+        var captured = new ArrayList<UmpAudioTap.CapturedSegment>();
+        var tap = new UmpAudioTap((a,b,c,d,e,f,g) -> true, captured::add, 65536, null);
+        var stream = new ByteArrayOutputStream();
+        writePart(stream,20,buildMediaHeader(3,"abcdefghijk",249,null,false,1,1809,0,0,61471,0,0));
+        writePart(stream,21,buildMediaPayload(3,new byte[13520]));
+        int boundary = stream.size();
+        writePart(stream,21,buildMediaPayload(3,new byte[47951]));
+        byte[] raw = stream.toByteArray();
+        ByteBuffer buffer = ByteBuffer.allocateDirect(raw.length + 16);
+        for (int start : new int[]{0, boundary}) {
+            int n = start == 0 ? boundary : raw.length - boundary;
+            buffer.position(7);
+            buffer.put(raw,start,n);
+            buffer.position(7);
+            assertTrue(StreamAudioCapture.validRead(buffer,n,7,buffer.limit()));
+            assertFalse(StreamAudioCapture.validRead(buffer,Integer.MAX_VALUE,7,buffer.limit()));
+            assertFalse(StreamAudioCapture.validRead(buffer,n,0,buffer.limit()));
+            assertFalse(StreamAudioCapture.validRead(buffer,n,7,buffer.limit()-1));
+            tap.feed(buffer,7,7+n);
+            assertEquals(7,buffer.position());
+            assertEquals(raw.length+16,buffer.limit());
+            if (start==0) assertTrue(captured.isEmpty());
+        }
+        tap.reset();
+        assertEquals(1,captured.size());
+        assertEquals(61471,captured.get(0).length());
+    }
 
     private static void writeUmpVarint(ByteArrayOutputStream out, long value) {
         if (value < 0x80) {

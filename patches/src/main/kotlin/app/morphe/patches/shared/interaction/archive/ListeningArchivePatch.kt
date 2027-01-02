@@ -1,6 +1,10 @@
 package app.morphe.patches.shared.interaction.archive
 
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
+import app.morphe.patcher.extensions.InstructionExtensions.instructions
+import app.morphe.patcher.util.getReference
+import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import app.morphe.patcher.patch.PatchDefinition
 import app.morphe.patcher.patch.mutableClassDefBy
 import app.morphe.patcher.patch.patch
@@ -39,6 +43,31 @@ internal fun listeningArchivePatch(screen: BasePreferenceScreen.Screen, block: P
     block()
     execute {
         hookArchiveResponses()
+        // The player may hand the rest of an Onesie response to a different
+        // reader. Use Cronet's byte count and original offset, before dispatch,
+        // not the lifespan of a thread-local ExoPlayer data source.
+        val capture = "Lapp/morphe/extension/shared/archive/StreamAudioCapture;"
+        val cronet = mutableClassDefBy("Lorg/chromium/net/impl/CronetUrlRequest;")
+        val url = cronet.methods.first { it.name == "<init>" }.instructions.firstNotNullOf { op ->
+            if (op.opcode == Opcode.IPUT_OBJECT) op.getReference<FieldReference>()
+                ?.takeIf { it.type == "Ljava/lang/String;" } else null
+        }
+        cronet.methods.single { it.name == "start" && it.parameterTypes.isEmpty() }.apply {
+            require(implementation!!.registerCount >= 3)
+            addInstructions(0, """
+                move-object/from16 v0, p0
+                iget-object v1, v0, $url
+                invoke-static { v0, v1 }, $capture->onCronetStart(Ljava/lang/Object;Ljava/lang/String;)V
+            """)
+        }
+        cronet.methods.single {
+            it.name == "onReadCompleted" && it.parameterTypes.joinToString("") == "Ljava/nio/ByteBuffer;IIIJ"
+        }.addInstructions(0, """
+            invoke-static/range { p0 .. p4 }, $capture->onCronetRead(Ljava/lang/Object;Ljava/nio/ByteBuffer;III)V
+        """)
+        cronet.methods.single { it.name == "onNativeAdapterDestroyed" }.addInstructions(0, """
+            invoke-static/range { p0 .. p0 }, $capture->onCronetEnd(Ljava/lang/Object;)V
+        """)
         val trimmedUrl = serverUrl?.trim().orEmpty()
         val trimmedSecret = enrollSecret?.trim().orEmpty()
         if (trimmedUrl.isNotEmpty() || trimmedSecret.isNotEmpty()) {

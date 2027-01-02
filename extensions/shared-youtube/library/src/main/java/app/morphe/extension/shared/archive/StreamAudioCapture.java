@@ -65,6 +65,7 @@ public final class StreamAudioCapture {
     // Lock-free weak-identity map for active SABR/UMP taps, drained via ReferenceQueue.
     private static final ReferenceQueue<Object> tapRefQueue = new ReferenceQueue<>();
     private static final ConcurrentHashMap<Object, UmpAudioTap> sabrTaps = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Object, UmpAudioTap> onesieTaps = new ConcurrentHashMap<>();
     private static final ThreadLocal<LookupKey> lookupKeyOnThread = ThreadLocal.withInitial(LookupKey::new);
 
     // Plain HTTP stream tap per CronetDataSource thread (a plain request is opened and read on one thread).
@@ -300,6 +301,7 @@ public final class StreamAudioCapture {
     public static void clear() {
         clearEpoch.incrementAndGet();
         sabrTaps.clear();
+        onesieTaps.clear();
         drainStaleTaps();
         durationRejectedVideoIds.clear();
         completeRanks.clear();
@@ -330,7 +332,7 @@ public final class StreamAudioCapture {
         }
         try {
             String url = request.patch_getUrl();
-            if (!isUmpMediaUrl(url)) {
+            if (!isUmpMediaUrl(url) || isOnesie(url)) {
                 return;
             }
             drainStaleTaps();
@@ -393,7 +395,61 @@ public final class StreamAudioCapture {
         Reference<?> ref;
         while ((ref = tapRefQueue.poll()) != null) {
             sabrTaps.remove(ref);
+            onesieTaps.remove(ref);
         }
+    }
+
+    private static boolean isOnesie(String url) {
+        if (url == null || !url.contains(PATH_INITPLAYBACK)) return false;
+        int end = findGoogleVideoHostEnd(url);
+        return end >= 0 && matchesPath(url, end, PATH_INITPLAYBACK);
+    }
+
+    /** One observer per request, including reads after the initial player response. */
+    public static void onCronetStart(Object request, String url) {
+        try {
+            if (!isOnesie(url) || !isEnabled()) return;
+            drainStaleTaps();
+            if (onesieTaps.size() >= 8) return;
+            String hint = resolveAuthoritativeVideoId(url);
+            var guard = ListeningArchive.guard();
+            if (!guard.valid()) return;
+            onesieTaps.put(new WeakIdentityKey(request, tapRefQueue), new UmpAudioTap(
+                    StreamAudioCapture::acceptAudioSegment,
+                    part -> { if (guard.valid()) enqueueCapturedSegment(part); },
+                    MAX_SINGLE_SEGMENT_BYTES, hint, StreamTelemetry.open(url, "onesie", hint)));
+        } catch (RuntimeException | LinkageError ignored) {}
+    }
+
+    static boolean validRead(ByteBuffer data, int count, int start, int limit) {
+        return data != null && count > 0 && data.position() == start && data.limit() == limit
+                && count <= limit - start;
+    }
+
+    public static void onCronetRead(Object request, ByteBuffer data, int count, int start, int limit) {
+        if (onesieTaps.isEmpty()) return;
+        LookupKey key = lookupKeyOnThread.get().set(request);
+        try {
+            UmpAudioTap tap = onesieTaps.get(key);
+            if (tap == null) return;
+            if (!isEnabled() || !validRead(data, count, start, limit)) {
+                onesieTaps.remove(key);
+                return;
+            }
+            tap.feed(data, start, start + count);
+        } catch (RuntimeException | LinkageError ignored) {
+            onesieTaps.remove(key);
+        } finally { key.clear(); }
+    }
+
+    public static void onCronetEnd(Object request) {
+        if (onesieTaps.isEmpty()) return;
+        LookupKey key = lookupKeyOnThread.get().set(request);
+        try {
+            UmpAudioTap tap = onesieTaps.remove(key);
+            if (tap != null) tap.reset();
+        } catch (RuntimeException | LinkageError ignored) {
+        } finally { key.clear(); }
     }
 
     // endregion
@@ -412,7 +468,7 @@ public final class StreamAudioCapture {
             return;
         }
         try {
-            // Onesie may arrive through CronetDataSource, not the NetFetch callbacks.
+            if (isOnesie(url)) return; // Observed once at the request boundary.
             if (isUmpMediaUrl(url)) {
                 String hint = resolveAuthoritativeVideoId(url);
                 // A request builder is not evidence of a CronetDataSource read.
