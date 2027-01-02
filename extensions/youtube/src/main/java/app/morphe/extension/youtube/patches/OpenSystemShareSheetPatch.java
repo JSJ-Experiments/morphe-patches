@@ -245,6 +245,13 @@ public final class OpenSystemShareSheetPatch {
 
         try {
             context.startActivity(chooserIntent);
+            try {
+                if (intentUrl.startsWith(videoURLPrefix)) {
+                    String id=intentUrl.substring(videoURLPrefix.length());
+                    if (id.matches("[a-zA-Z0-9_-]{11}"))
+                        app.morphe.extension.shared.archive.ListeningArchive.recordEvent("share_sheet_opened",id,"{}");
+                }
+            } catch (RuntimeException | LinkageError ignored) {}
         } catch (Exception ex) {
             Logger.printException(() -> "Can not open System Share panel: " + intentUrl, ex);
         }

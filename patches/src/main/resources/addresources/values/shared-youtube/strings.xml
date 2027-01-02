@@ -657,7 +657,7 @@ The ID of the video you watch is sent to the Return YouTube Dislike API, and you
     <string name="morphe_archive_audio_max_mb_title">Audio staging cache limit (MB)</string>
     <string name="morphe_archive_audio_max_mb_summary">Megabytes, from 16 to 4096. Offloaded tracks are evicted first</string>
     <string name="morphe_archive_art_title">Smart thumbnail downloads</string>
-    <string name="morphe_archive_art_summary">While recording, fetch covers for up to 200 recent items over unmetered Wi-Fi</string>
+    <string name="morphe_archive_art_summary">Fetch covers for up to 200 recent items on unmetered Wi-Fi and keep scrub previews already loaded by the app</string>
     <string name="morphe_archive_max_minutes_title">Maximum duration for capture</string>
     <string name="morphe_archive_max_minutes_summary">Minutes, from 0 (unlimited) to 1440. Longer plays still appear in history</string>
     <string name="morphe_archive_charging_title">Only while charging</string>
@@ -666,8 +666,14 @@ The ID of the video you watch is sent to the Return YouTube Dislike API, and you
     <string name="morphe_archive_min_battery_summary">Battery percentage, from 0 to 100. Ignored while charging</string>
     <string name="morphe_archive_offload_enabled_title">Auto-offload to server</string>
     <string name="morphe_archive_offload_enabled_summary">Automatically offload local audio, history and metadata when rules below are met</string>
-    <string name="morphe_archive_network_names_title">Archive network and audio device names</string>
-    <string name="morphe_archive_network_names_summary">Include available Wi-Fi and audio output names in listening history and server sync</string>
+    <string name="morphe_archive_network_names_title">Archive Wi-Fi names</string>
+    <string name="morphe_archive_network_names_summary">Include available Wi-Fi names in listening history and server sync</string>
+    <string name="morphe_archive_output_names_title">Archive audio device names</string>
+    <string name="morphe_archive_output_names_summary">Include available output names, such as Bluetooth headphones, in history and server sync</string>
+    <string name="morphe_archive_searches_title">Archive searches</string>
+    <string name="morphe_archive_searches_summary">Include available search terms, predictions and results in history and server sync</string>
+    <string name="morphe_archive_comments_title">Archive comments</string>
+    <string name="morphe_archive_comments_summary">Include loaded comment and reply text in history and server sync</string>
     <string name="morphe_archive_proxy_url_title">Local Clash or Mihomo controller</string>
     <string name="morphe_archive_proxy_url_summary">Leave blank to disable. Use http://127.0.0.1:9090 to archive matching media routes, destination IPs and cached delay.</string>
     <string name="morphe_archive_proxy_secret_title">Local controller secret</string>

@@ -32,18 +32,31 @@ final class PlaybackContext {
     private static long foregroundStart = -1;
     private static Object foregroundProfile, foregroundOwner;
     private static volatile String surface = "unknown";
+    private static volatile boolean changedOutput;
 
     static void register(Context app) {
         BroadcastReceiver receiver = new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) {
+                changedOutput=true;
                 if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
-                    ListeningArchive.recordEvent("audio_becoming_noisy", null, "{}");
+                    ListeningArchive.playbackSignal("audio_becoming_noisy", "{}");
                 }
             }
         };
         IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        // Broadcasts only invalidate the sample. Never trust device/volume extras.
+        filter.addAction("android.media.VOLUME_CHANGED_ACTION");
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
         if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver,filter,Context.RECEIVER_NOT_EXPORTED);
         else app.registerReceiver(receiver,filter);
+        try {
+            AudioManager audio=app.getSystemService(AudioManager.class);
+            if (audio!=null) audio.registerAudioDeviceCallback(new android.media.AudioDeviceCallback() {
+                @Override public void onAudioDevicesAdded(AudioDeviceInfo[] devices) { changedOutput=true; }
+                @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] devices) { changedOutput=true; }
+            },new android.os.Handler(android.os.Looper.getMainLooper()));
+        } catch (RuntimeException ignored) {}
     }
 
     static void surface(String value) {
@@ -68,8 +81,9 @@ final class PlaybackContext {
     }
 
     static void tick(String video, boolean foreground, long now, boolean changed) {
-        if (!changed && now < nextSample) return;
+        if (!changed && now < nextSample && (!changedOutput || now < nextSample-29000)) return;
         if (!pending.compareAndSet(false,true)) return;
+        changedOutput=false;
         nextSample = now + 30000;
         Object profile = ListeningArchive.profileEpoch(), owner = AuthUtils.getAccountEpoch();
         long generation = ListeningArchive.currentGeneration();
@@ -132,7 +146,7 @@ final class PlaybackContext {
                 JSONArray routes = new JSONArray();
                 for (AudioDeviceInfo device : audio.getAudioDevicesForAttributes(attr)) {
                     JSONObject route = new JSONObject().put("type",device.getType());
-                    if (app.morphe.extension.shared.settings.SharedYouTubeSettings.ARCHIVE_NETWORK_NAMES.get()
+                    if (app.morphe.extension.shared.settings.SharedYouTubeSettings.ARCHIVE_OUTPUT_NAMES.get()
                             && device.getProductName()!=null)
                         route.put("name",ArchiveText.clean(device.getProductName().toString(),96));
                     routes.put(route);

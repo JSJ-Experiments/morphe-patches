@@ -53,6 +53,14 @@ public class UmpAudioTapTest {
         assertEquals(AudioSegmentStore.WriteOutcome.WRITTEN,cold.writeSegment(captured.get(2),1000000));
         assertFalse(cold.acknowledge(track,true));
         assertEquals(1,cold.listTracks(true).get(0).segmentCount());
+        assertEquals(AudioSegmentStore.WriteOutcome.DUPLICATE,cold.writeSegment(captured.get(0),1000000));
+        cold.clear();
+        var tail=captured.get(1);
+        var legacy=new UmpAudioTap.CapturedSegment(tail.videoId(),251,tail.container(),null,
+                false,1,300,-1,0,tail.data(),tail.length());
+        assertEquals(AudioSegmentStore.WriteOutcome.WRITTEN,cold.writeSegment(legacy,1000000));
+        for (int i=0;i<2;i++)
+            assertEquals(AudioSegmentStore.WriteOutcome.WRITTEN,cold.writeSegment(captured.get(i),1000000));
         cold.clear();
         dir.delete();
     }

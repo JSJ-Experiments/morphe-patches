@@ -277,7 +277,8 @@ final class ArchiveOffloadClient {
             throw new IOException("Track-aware archive server required; staged audio retained");
         }
         // Step 2: Read pending batch from SQLite on archive IO thread.
-        ArchiveStore.PendingBatch batch = ListeningArchive.queryBlocking(db -> {
+        long generation=ListeningArchive.currentGeneration();
+        ArchiveStore.PendingBatch first = ListeningArchive.queryBlocking(db -> {
             db.applyForgotten(missingResp.optJSONArray("forgotten"));
             TextArchive.schedule(db, ListeningArchive.historyAccount());
             return db.readPendingBatch(200);
@@ -285,7 +286,12 @@ final class ArchiveOffloadClient {
         int pushedSpans = 0;
         int pushedEvents = 0;
 
-        if (!batch.spans().isEmpty() || !batch.events().isEmpty() || !batch.media().isEmpty()) {
+        int pages=manual?20:3;
+        for (int page=0;page<pages;page++) {
+            var batch=page==0?first:ListeningArchive.queryBlocking(db->db.readPendingBatch(200));
+            if (generation!=ListeningArchive.currentGeneration() || !ListeningArchive.enabled()
+                    || !first.installationId().equals(batch.installationId())) return "Archive stopped";
+            if (batch.spans().isEmpty() && batch.events().isEmpty() && batch.media().isEmpty()) break;
             JSONObject body = new JSONObject()
                     .put("app_id", appId)
                     .put("schema_version", 2)
@@ -300,12 +306,14 @@ final class ArchiveOffloadClient {
                     || resp.optInt("accepted_events", -1) != batch.events().size()) {
                 throw new IOException("Batch ingest rejected");
             }
-            pushedSpans = batch.spans().size();
-            pushedEvents = batch.events().size();
+            pushedSpans += batch.spans().size();
+            pushedEvents += batch.events().size();
             ListeningArchive.queryBlocking(db -> {
                 db.markBatchSynced(batch);
                 return Boolean.TRUE;
             });
+            if (!batch.more()) break;
+            if (page+1==pages) scheduleAutoOffload();
         }
 
         Set<AudioKey> missingAudio = new HashSet<>(), presentAudio = new HashSet<>();
@@ -352,7 +360,7 @@ final class ArchiveOffloadClient {
                     }
                     JSONObject manifest = new JSONObject().put("video", track.videoId()).put("track", track.trackKey())
                             .put("itag", track.itag()).put("container", track.container()).put("duration", duration)
-                            .put("installation", batch.installationId()).put("parts", rows);
+                            .put("installation", first.installationId()).put("parts", rows);
                     JSONObject check = postJson(baseUrl + "/v1/parts/missing", token, appId, deviceName, appVersion, manifest);
                     JSONArray missing = check.getJSONArray("missing");
                     Set<String> needed = new HashSet<>();
@@ -457,19 +465,48 @@ final class ArchiveOffloadClient {
             }
         }
 
+        int sheets=0;
+        if (missingResp.optInt("storyboards")==1) {
+            int limit=manual?20:4;
+            while (sheets<limit && generation==ListeningArchive.currentGeneration()
+                    && ListeningArchive.enabled() && SharedYouTubeSettings.ARCHIVE_ART.get()) {
+                var item=ListeningArchive.queryBlocking(StoryboardArchive::next);
+                if (item==null) break;
+                String url=baseUrl+"/v1/storyboards";
+                var header=item.header().put("installation",first.installationId());
+                JSONObject receipt=postJson(url,token,appId,deviceName,appVersion,header);
+                if (receipt.optBoolean("missing")) {
+                    if (generation!=ListeningArchive.currentGeneration() || !ListeningArchive.enabled()
+                            || !SharedYouTubeSettings.ARCHIVE_ART.get()) break;
+                    header.put("jpeg",android.util.Base64.encodeToString(item.jpeg(),android.util.Base64.NO_WRAP));
+                    receipt=postJson(url,token,appId,deviceName,appVersion,header);
+                }
+                if (!receipt.optBoolean("ok") || !item.digest().equals(receipt.optString("digest")))
+                    throw new IOException("Storyboard receipt missing");
+                ListeningArchive.queryBlocking(store->{
+                    if (generation==ListeningArchive.currentGeneration())
+                        store.textDatabase().delete("storyboards","rowid=? AND digest=?",
+                                new String[]{Long.toString(item.row()),item.digest()});
+                    return true;
+                });
+                sheets++;
+            }
+            if (sheets==limit) scheduleAutoOffload();
+        }
         // Step 5: Sync Morphe settings JSON if enabled.
         String settingsNote = "";
         if (SharedYouTubeSettings.ARCHIVE_SYNC_SETTINGS.get()) {
             settingsNote = SettingsSync.syncNow(baseUrl, token, appId, deviceName, appVersion);
         }
 
-        if (pushedEvents >= 200 || pushedSpans >= 200 || offloadedAudio >= MAX_BLOBS_PER_CYCLE
+        if (offloadedAudio >= MAX_BLOBS_PER_CYCLE
                 || offloadedThumbs >= MAX_BLOBS_PER_CYCLE) scheduleAutoOffload();
         StringBuilder summary = new StringBuilder();
         summary.append("Offloaded ").append(offloadedAudio).append(" audio");
         if (reclaimedAudio > 0) summary.append(" (").append(reclaimedAudio).append(" reclaimed)");
         summary.append(", ").append(pushedSpans).append(" spans, ").append(pushedEvents).append(" events, ").append(offloadedThumbs).append(" covers");
         if (!settingsNote.isEmpty()) summary.append(" · ").append(settingsNote);
+        if (sheets>0) summary.append(" · ").append(sheets).append(" storyboard sheets");
 
         if (missingResp.optInt("sync_health") == 1) {
             JSONObject health = ListeningArchive.queryBlocking(ArchiveStore::syncHealth);

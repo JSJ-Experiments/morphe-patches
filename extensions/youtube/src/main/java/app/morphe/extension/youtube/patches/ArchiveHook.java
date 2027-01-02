@@ -15,8 +15,11 @@ public final class ArchiveHook {
             if (!ListeningArchive.recording()) return;
             ListeningArchive.surface(VideoInformation.isShortsPlayerInFront() ? "shorts" :
                     app.morphe.extension.youtube.shared.PlayerType.getCurrent().name());
-            ListeningArchive.tick(VideoInformation.getVideoId(), position, VideoInformation.getVideoLength(),
+            String video=VideoInformation.getVideoId();
+            ListeningArchive.tick(video, position, VideoInformation.getVideoLength(),
                     VideoInformation.getVideoTitle(), VideoInformation.getChannelName());
+            if (video!=null) ListeningArchive.playerDetails(video,VideoInformation.getChannelId(),
+                    VideoInformation.getPlaylistId(),VideoInformation.isLiveStream());
         } catch (RuntimeException ex) {
             Logger.printException(() -> "Archive playback sample failed", ex);
         }

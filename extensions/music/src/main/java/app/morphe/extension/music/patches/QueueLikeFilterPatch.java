@@ -202,6 +202,8 @@ public final class QueueLikeFilterPatch {
     public static void onPlaylistChanged(@Nullable String videoId,
                                          @Nullable String newPlaylistId,
                                          int playlistIndex) {
+        try { ListeningArchive.playlist(videoId,newPlaylistId,playlistIndex); }
+        catch (RuntimeException | LinkageError ignored) {}
         if (!Settings.QUEUE_LIKE_FILTER.get()) {
             return;
         }

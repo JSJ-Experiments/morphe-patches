@@ -35,6 +35,9 @@ private val archiveHooks = patch {
             0, "invoke-static { p0 }, Lapp/morphe/extension/shared/archive/ListeningArchive;->onCreate(Landroid/app/Activity;)V"
         )
         musicVideoTimeHook(HOOK, "onTick")
+        app.morphe.patches.music.interaction.audioducking.AudioFocusChangeFingerprint.method.addInstruction(
+            0, "invoke-static/range { p1 .. p1 }, Lapp/morphe/extension/shared/archive/ListeningArchive;->focusChanged(I)V"
+        )
         addSetMetadataHook("${HOOK}->onMetadata(Landroid/media/MediaMetadata;)V")
         addSetPlaybackStateHook("${HOOK}->onPlaybackState(Landroid/media/session/PlaybackState;)V")
         hookMediaRequest("${STREAM_CAPTURE}->onMediaRequest")

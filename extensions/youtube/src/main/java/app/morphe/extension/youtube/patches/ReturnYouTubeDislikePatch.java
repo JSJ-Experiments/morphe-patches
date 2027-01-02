@@ -653,6 +653,16 @@ public class ReturnYouTubeDislikePatch {
      */
     public static void sendVote(String endpoint, String videoId) {
         try {
+            String kind=switch(endpoint==null?"":endpoint) {
+                case "like/like" -> "like";
+                case "like/dislike" -> "dislike";
+                case "like/removelike" -> "unlike";
+                default -> null;
+            };
+            if (kind!=null && videoId!=null && videoId.matches("[a-zA-Z0-9_-]{11}"))
+                app.morphe.extension.shared.archive.ListeningArchive.recordEvent(kind,videoId,"{}");
+        } catch (RuntimeException | LinkageError ignored) {}
+        try {
             if (!RYD_ENABLED) {
                 return;
             }

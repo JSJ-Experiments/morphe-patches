@@ -70,6 +70,8 @@ public final class ListeningArchive {
     private static String current = "", title = "", artist = "";
     private static long duration;
     private static Metadata metadata;
+    private static String lastPlaylist, lastChannel, lastSessionMeta;
+    private static boolean lastLive;
     private static final AtomicLong generation = new AtomicLong();
     private static final AtomicBoolean lifecycleRegistered = new AtomicBoolean();
     private static final AtomicInteger startedActivities = new AtomicInteger();
@@ -169,6 +171,7 @@ public final class ListeningArchive {
         health.reset();
         ranges.reset();
         metadata = null;
+        lastPlaylist = lastChannel = lastSessionMeta = null;
         current = title = artist = sampledVideo = "";
         duration = 0;
     }
@@ -377,6 +380,75 @@ public final class ListeningArchive {
         metadata = new Metadata(resolvedId,
                 text(data.getString(MediaMetadata.METADATA_KEY_TITLE)),
                 text(data.getString(MediaMetadata.METADATA_KEY_ARTIST)), SystemClock.elapsedRealtime());
+        if (!BaseVideoInformation.isVideoId(resolvedId)) return;
+        String album=text(data.getString(MediaMetadata.METADATA_KEY_ALBUM));
+        String albumArtist=text(data.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST));
+        String composer=text(data.getString(MediaMetadata.METADATA_KEY_COMPOSER));
+        String date=text(data.getString(MediaMetadata.METADATA_KEY_DATE));
+        if (!album.isEmpty() || !albumArtist.isEmpty() || !composer.isEmpty() || !date.isEmpty()) {
+            String key=resolvedId+"\0"+album+"\0"+albumArtist+"\0"+composer+"\0"+date;
+            if (!key.equals(lastSessionMeta)) {
+                lastSessionMeta=key;
+                var guard=guard();
+                execute(false,store->{
+                    if (!guard.valid()) return;
+                    var m=new org.json.JSONObject().put("source","media_session");
+                    if (!album.isEmpty()) m.put("album",ArchiveText.clean(album,512));
+                    if (!albumArtist.isEmpty()) m.put("album_artist",ArchiveText.clean(albumArtist,256));
+                    if (!composer.isEmpty()) m.put("composer",ArchiveText.clean(composer,256));
+                    if (!date.isEmpty()) m.put("date",ArchiveText.clean(date,64));
+                    details(store,guard,resolvedId,m);
+                });
+            }
+        }
+    }
+
+    private static void details(ArchiveStore store, Guard guard, String video, org.json.JSONObject m) throws Exception {
+        var scope=new TextArchive.Scope(historyAccount(),guard.owner(),guard.profile(),guard.generation());
+        if (scope.valid() && !scope.account().isEmpty())
+            TextArchive.passive(store,scope,video,m.toString(),null,null);
+    }
+
+    /** Pass the front player's IDs only after actual progress, never a pending preload. */
+    public static synchronized void playerDetails(String video,String channel,String playlist,boolean live) {
+        if (!video.equals(current) || !ranges.heardCurrentPlay() || !enabled()) return;
+        if (java.util.Objects.equals(lastPlaylist,playlist) && java.util.Objects.equals(lastChannel,channel)
+                && live==lastLive) return;
+        lastPlaylist=playlist;
+        lastChannel=channel;
+        lastLive=live;
+        var guard=guard();
+        execute(false,store->{
+            if (!guard.valid()) return;
+            var m=new org.json.JSONObject().put("source","front_player");
+            if (channel!=null && channel.matches("[a-zA-Z0-9_-]{1,64}")) m.put("channelId",channel);
+            if (playlist!=null && playlist.matches("[a-zA-Z0-9_-]{1,128}")) m.put("playlist_id",playlist);
+            if (live) m.put("isLive",true);
+            if (m.length()>1) details(store,guard,video,m);
+        });
+    }
+
+    public static void playlist(String video,String playlist,int index) {
+        if (!enabled() || !BaseVideoInformation.isVideoId(video) || playlist==null || playlist.isEmpty()) return;
+        var guard=guard();
+        execute(false,store->{
+            if (!guard.valid() || !playlist.matches("[a-zA-Z0-9_-]{1,128}")) return;
+            var m=new org.json.JSONObject().put("source","playlist_response").put("playlist_id",playlist);
+            if (index>=0) m.put("playlist_index",index);
+            details(store,guard,video,m);
+        });
+    }
+
+    static synchronized void playbackSignal(String kind,String data) {
+        if (!current.isEmpty() && ranges.heardCurrentPlay() && enabled() && epoch==AuthUtils.getAccountEpoch())
+            recordEvent(kind,current,data);
+    }
+
+    public static void focusChanged(int change) {
+        try {
+            if (change>=-3 && change<=1 && change!=0)
+                playbackSignal("audio_focus","{\"change\":"+change+"}");
+        } catch (RuntimeException | LinkageError ignored) {}
     }
 
     /**
@@ -472,6 +544,7 @@ public final class ListeningArchive {
         if (range != null && !video.equals(range.video())) persist(range, cachedAccountId);
         if (!video.equals(current)) {
             if (!current.isEmpty()) health.reset();
+            lastPlaylist = lastChannel = lastSessionMeta = null;
             current = video;
             duration = 0;
             title = artist = "";

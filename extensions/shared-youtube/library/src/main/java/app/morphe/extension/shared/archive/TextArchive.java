@@ -336,8 +336,16 @@ public final class TextArchive {
                 JSONObject body=new JSONObject().put("videoId",video).put("context",new JSONObject()
                         .put("client",new JSONObject().put("clientName","ANDROID").put("clientVersion","20.10.38")));
                 JSONObject player=request("https://www.youtube.com/youtubei/v1/player?prettyPrint=false"+
-                        "&fields=videoDetails,microformat.playerMicroformatRenderer,captions,playabilityStatus.status,playerConfig.audioConfig",body);
+                        "&fields=videoDetails,microformat.playerMicroformatRenderer,captions,playabilityStatus(status,reason),playerConfig.audioConfig",body);
                 JSONObject metadata=ArchiveText.metadata(player,video);
+                if (player.optJSONObject("videoDetails")==null && metadata.has("availability")
+                        && !"available".equals(metadata.getString("availability"))) {
+                    String restricted=metadata.put("source","player").toString();
+                    ListeningArchive.execute(false,store->{
+                        if (exists(store,scope,video)) store.recordEvent(System.currentTimeMillis(),
+                                "video_metadata",video,restricted,scope.account);
+                    });
+                }
                 if (metadata.length()==0 || player.optJSONObject("videoDetails")==null) throw new Failure(missingDetails(player));
                 metadata.put("source","player");
                 long observed=System.currentTimeMillis();
@@ -352,8 +360,15 @@ public final class TextArchive {
             } catch (Exception ex) {
                 reason=diagnostic(ex);
                 String failure=reason;
-                if (job.metadata && scope.valid() && Artwork.assetReady())
-                    ListeningArchive.execute(false,store->outcome(store,scope,job,false,"pending",failure,0));
+                if (job.metadata && scope.valid() && Artwork.assetReady()) {
+                    // Anonymous enrichment cannot solve sign-in or confirmation gates.
+                    // Keep native snapshots and handle advertised captions independently.
+                    String state=switch (failure) {
+                        case "login_required","confirmation_required","unplayable" -> "unavailable";
+                        default -> "pending";
+                    };
+                    ListeningArchive.execute(false,store->outcome(store,scope,job,false,state,failure,0));
+                }
             }
         }
         if (!job.captions || !scope.valid() || !Artwork.assetReady()) return;

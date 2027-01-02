@@ -47,6 +47,7 @@ final class ArchiveStore {
         db = SQLiteDatabase.openOrCreateDatabase(dbFile, null);
         db.enableWriteAheadLogging();
         TextArchive.init(db);
+        StoryboardArchive.init(db);
         ensureColumn("text_jobs","metadata_attempts","INTEGER DEFAULT 0");
         ensureColumn("text_jobs","metadata_retry","INTEGER DEFAULT 0");
         ensureColumn("text_jobs","metadata_state","TEXT DEFAULT 'pending'");
@@ -151,7 +152,7 @@ final class ArchiveStore {
 
     SQLiteDatabase textDatabase() { return db; }
 
-    private boolean forgotten(long start, long elapsed) {
+    boolean forgotten(long start, long elapsed) {
         try (Cursor c = db.rawQuery("SELECT 1 FROM forgotten WHERE lo<? AND hi>? LIMIT 1",
                 new String[]{Long.toString(start + Math.max(1, elapsed)), Long.toString(start)})) {
             return c.moveToFirst();
@@ -177,6 +178,7 @@ final class ArchiveStore {
                 db.delete("spans", spans, args);
                 db.delete("events", events, args);
                 db.delete("cues", events, args);
+                db.delete("storyboards", events, args);
             }
             db.execSQL("DELETE FROM cues WHERE video IN forgotten_videos AND NOT EXISTS " +
                     "(SELECT 1 FROM spans WHERE spans.video=cues.video AND spans.account_id=cues.account)");
@@ -197,9 +199,9 @@ final class ArchiveStore {
     JSONObject syncHealth() throws Exception {
         return new JSONObject().put("installation", installationId)
                 .put("pending", queryLong("SELECT (SELECT COUNT(*) FROM spans WHERE synced=0)+" +
-                        "(SELECT COUNT(*) FROM events WHERE synced=0)"))
+                        "(SELECT COUNT(*) FROM events WHERE synced=0)+(SELECT COUNT(*) FROM storyboards)"))
                 .put("oldest", queryLong("SELECT COALESCE(MIN(t),0) FROM (SELECT MIN(started) t FROM spans " +
-                        "WHERE synced=0 UNION ALL SELECT MIN(ts) FROM events WHERE synced=0)"))
+                        "WHERE synced=0 UNION ALL SELECT MIN(ts) FROM events WHERE synced=0 UNION ALL SELECT MIN(ts) FROM storyboards)"))
                 .put("dropped", ListeningArchive.dropped.get());
     }
 
@@ -250,7 +252,8 @@ final class ArchiveStore {
             List<Long> events,
             JSONArray mediaJson,
             JSONArray spansJson,
-            JSONArray eventsJson
+            JSONArray eventsJson,
+            boolean more
     ) {}
 
     record PendingBlob(String videoId, int itag, String container, String accountId, long length) {}
@@ -315,12 +318,20 @@ final class ArchiveStore {
 
         List<Long> eventIds = new ArrayList<>();
         JSONArray eventsJson = new JSONArray();
+        int chars=0;
+        boolean capped=false;
         try (Cursor c = db.rawQuery(
                 "SELECT id,ts,kind,video,payload,account_id FROM events WHERE synced=0 ORDER BY id ASC LIMIT ?",
                 new String[]{Integer.toString(limit)})) {
             while (c.moveToNext()) {
                 long id = c.getLong(0);
                 String vid = c.getString(3);
+                String payload=c.getString(4);
+                // Bound JSON expansion, including the second layer of string escaping.
+                // Fetching only a few large observations must still schedule the next page.
+                int length=payload==null?0:payload.length();
+                if (chars>0 && chars+length>384*1024) { capped=true; break; }
+                chars+=length;
                 eventIds.add(id);
                 if (vid != null && !vid.isEmpty()) referencedVideos.add(vid);
                 eventsJson.put(new JSONObject()
@@ -328,7 +339,7 @@ final class ArchiveStore {
                         .put("ts_ms", c.getLong(1))
                         .put("kind", c.getString(2))
                         .put("video_id", vid)
-                        .put("payload", c.getString(4))
+                        .put("payload", payload)
                         .put("account_id", c.getString(5)));
             }
         }
@@ -349,7 +360,8 @@ final class ArchiveStore {
                 }
             }
         }
-        return new PendingBatch(installationId, mediaIds, spanKeys, eventIds, mediaJson, spansJson, eventsJson);
+        return new PendingBatch(installationId, mediaIds, spanKeys, eventIds, mediaJson, spansJson, eventsJson,
+                capped || eventIds.size()==limit || spanKeys.size()==limit);
     }
 
     void markBatchSynced(PendingBatch batch) {
@@ -622,7 +634,7 @@ final class ArchiveStore {
         String nextId = java.util.UUID.randomUUID().toString();
         db.beginTransaction();
         try {
-            for (String table : new String[]{"spans", "media", "art", "audio_tracks", "events", "storage_samples", "cues", "text_jobs", "caption_retry"}) {
+            for (String table : new String[]{"spans", "media", "art", "audio_tracks", "events", "storage_samples", "cues", "text_jobs", "caption_retry", "storyboards"}) {
                 db.delete(table, null, null);
             }
             writeMeta("installation_id", nextId);

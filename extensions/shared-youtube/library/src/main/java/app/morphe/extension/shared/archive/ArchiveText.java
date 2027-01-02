@@ -44,9 +44,20 @@ final class ArchiveText {
         JSONObject d=response.optJSONObject("videoDetails");
         if (d!=null && !video.equals(d.optString("videoId"))) throw new IllegalArgumentException();
         for (String key:new String[]{"title","author","channelId","lengthSeconds","viewCount","isLiveContent",
-                "isLive","isPrivate","isUnpluggedCorpus","isUpcoming","isPostLiveDvr","averageRating"})
+                "isLive","isPrivate","isUnpluggedCorpus","isUpcoming","isPostLiveDvr","averageRating",
+                "likeCount","commentCount","defaultAudioLanguage","defaultLanguage","isVerified","subscriberCount"})
             field(result,d,key,key,512);
         field(result,d,"shortDescription","description",8000);
+        if (result.has("description")) {
+            String desc=result.getString("description");
+            var tags=new JSONArray();
+            var matcher=java.util.regex.Pattern.compile("(?<![\\p{L}\\p{N}_])#[\\p{L}\\p{N}_]{1,64}")
+                    .matcher(desc);
+            while (matcher.find() && tags.length()<32) tags.put(matcher.group());
+            if (tags.length()>0) result.put("hashtags",tags);
+            var chapters=extractChapters(desc);
+            if (chapters.length()>=2) result.put("chapters",chapters);
+        }
         JSONArray keywords=d==null?null:d.optJSONArray("keywords");
         if (keywords!=null) {
             JSONArray tags=new JSONArray();
@@ -66,7 +77,7 @@ final class ArchiveText {
             if (pos>=0 && channel.substring(pos+1).matches("@[\\p{L}\\p{N}_.-]{1,100}"))
                 result.put("handle",channel.substring(pos+1));
             JSONObject live=micro.optJSONObject("liveBroadcastDetails");
-            for (String key:new String[]{"startTimestamp","endTimestamp","isLiveNow","concurrentViewers"})
+            for (String key:new String[]{"startTimestamp","endTimestamp","scheduledStartTime","isLiveNow","concurrentViewers"})
                 field(result,live,key,key,64);
         }
         JSONObject config=response.optJSONObject("playerConfig");
@@ -85,9 +96,40 @@ final class ArchiveText {
             if (offered.length()>0) result.put("offered",offered);
         }
         JSONObject status=response.optJSONObject("playabilityStatus");
+        if (status!=null) {
+            switch(status.optString("reason")) {
+                case "This video is private", "This video is private." -> result.put("availability","private");
+                case "This video has been removed by the uploader.", "This video has been deleted." ->
+                        result.put("availability","deleted");
+                case "The uploader has not made this video available in your country." ->
+                        result.put("availability","region_restricted");
+            }
+        }
         if (status!=null && "OK".equals(status.optString("status"))) result.put("availability","available");
         if (d!=null && d.optBoolean("isPrivate")) result.put("availability","private");
         return result;
+    }
+
+    private static final java.util.regex.Pattern CHAPTER_LINE=java.util.regex.Pattern.compile(
+            "^\\s*(?:[-*•]\\s*)?(?:(\\d{1,2}):)?(\\d{1,2}):(\\d{2})\\s*(?:[-–—:|]\\s*|\\s+)(.+?)\\s*$");
+
+    static JSONArray extractChapters(String description) throws Exception {
+        JSONArray out=new JSONArray();
+        long prev=-1;
+        for (String line:description.split("\\R")) {
+            if (out.length()>=64) break;
+            var m=CHAPTER_LINE.matcher(line);
+            if (!m.matches()) continue;
+            long h=m.group(1)==null?0:Long.parseLong(m.group(1));
+            long min=Long.parseLong(m.group(2)), sec=Long.parseLong(m.group(3));
+            if (sec>=60 || (m.group(1)!=null && min>=60)) continue;
+            long ms=(h*3600L+min*60L+sec)*1000L;
+            String title=clean(m.group(4),120);
+            if (ms<=prev || title.isEmpty()) continue;
+            prev=ms;
+            out.put(new JSONObject().put("start_ms",ms).put("title",title));
+        }
+        return out;
     }
 
     static String timedUrl(String url,String video) {
@@ -190,53 +232,4 @@ final class ArchiveText {
         return cues;
     }
 
-    static JSONObject suggestions(JSONObject root,String endpoint) throws Exception {
-        JSONArray ids=new JSONArray(),chips=new JSONArray(),shelves=new JSONArray();
-        collect(root,ids,chips,shelves,0,new int[]{12000});
-        if (ids.length()==0 && chips.length()==0 && shelves.length()==0) return null;
-        return new JSONObject().put("source",endpoint).put("evidence","fetched")
-                .put("items",ids).put("chips",chips).put("shelves",shelves);
-    }
-
-    private static String label(JSONObject item,String key) {
-        if (item==null) return "";
-        JSONObject text=item.optJSONObject(key);
-        if (text==null) return "";
-        String value=text.optString("simpleText","");
-        JSONArray runs=text.optJSONArray("runs");
-        if (value.isEmpty() && runs!=null && runs.optJSONObject(0)!=null)
-            value=runs.optJSONObject(0).optString("text","");
-        return clean(value,64);
-    }
-
-    private static void collect(Object node,JSONArray ids,JSONArray chips,JSONArray shelves,int depth,int[] budget) {
-        if (depth>32 || --budget[0]<0 || ids.length()>=100) return;
-        if (node instanceof JSONArray list) {
-            for (int i=0;i<list.length() && budget[0]>0;i++) collect(list.opt(i),ids,chips,shelves,depth+1,budget);
-        } else if (node instanceof JSONObject obj) {
-            for (var keys=obj.keys();keys.hasNext() && budget[0]>0;) {
-                String key=keys.next();
-                Object child=obj.opt(key);
-                if (child instanceof JSONObject r) {
-                    if (key.equals("chipCloudChipRenderer") && chips.length()<10) {
-                        String title=label(r,"text");
-                        if (!title.isEmpty()) chips.put(title);
-                    }
-                    if ((key.equals("shelfRenderer") || key.equals("musicShelfRenderer")) && shelves.length()<8) {
-                        String title=label(r,"title");
-                        if (!title.isEmpty()) shelves.put(title);
-                    }
-                    if (key.equals("videoRenderer") || key.equals("compactVideoRenderer") ||
-                            key.equals("reelItemRenderer") || key.equals("playlistPanelVideoRenderer") ||
-                            key.equals("musicResponsiveListItemRenderer")) {
-                        String id=r.optString("videoId","");
-                        if (id.isEmpty() && r.optJSONObject("playlistItemData")!=null)
-                            id=r.optJSONObject("playlistItemData").optString("videoId","");
-                        if (ids.length()<100 && id.matches("[a-zA-Z0-9_-]{11}")) ids.put(id);
-                    }
-                }
-                collect(child,ids,chips,shelves,depth+1,budget);
-            }
-        }
-    }
 }

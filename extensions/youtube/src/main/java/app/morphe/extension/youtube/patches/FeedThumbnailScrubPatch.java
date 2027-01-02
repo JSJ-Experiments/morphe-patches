@@ -47,6 +47,7 @@ import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.ResourceUtils;
 import app.morphe.extension.shared.StringRef;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.archive.StoryboardArchive;
 import app.morphe.extension.shared.patches.ElementHostsPatch;
 import app.morphe.extension.shared.patches.RenderNextElementsPatch;
 import app.morphe.extension.shared.requests.RequestErrors;
@@ -533,6 +534,7 @@ public final class FeedThumbnailScrubPatch {
             }
             return;
         }
+        var guard=StoryboardArchive.begin();
         Utils.runOnBackgroundThread(() -> {
             byte[] downloaded = null;
             try {
@@ -553,6 +555,9 @@ public final class FeedThumbnailScrubPatch {
                     activeOverlay.setLoading(false);
                 }
             });
+            if (downloaded!=null) StoryboardArchive.loaded(guard,videoId,level.levelIndex(),location.sheetIndex(),
+                    level.frameWidth(),level.frameHeight(),level.frameCount(),level.columns(),level.rows(),
+                    level.intervalMs(),totalDurationMs,downloaded);
         });
     }
 
@@ -569,6 +574,9 @@ public final class FeedThumbnailScrubPatch {
         if (!FeedThumbnailStoryboard.beginSheetFetch(neighborUrl, nowMs)) {
             return;
         }
+        var guard=StoryboardArchive.begin();
+        String videoId=activeVideoId;
+        long duration=activeDurationSeconds*1000L;
         Utils.runOnBackgroundThread(() -> {
             byte[] downloaded = null;
             try {
@@ -580,6 +588,9 @@ public final class FeedThumbnailScrubPatch {
             } finally {
                 FeedThumbnailStoryboard.finishSheetFetch(neighborUrl, downloaded, System.currentTimeMillis());
             }
+            if (downloaded!=null) StoryboardArchive.loaded(guard,videoId,level.levelIndex(),neighborIndex,
+                    level.frameWidth(),level.frameHeight(),level.frameCount(),level.columns(),level.rows(),
+                    level.intervalMs(),duration,downloaded);
         });
     }
 

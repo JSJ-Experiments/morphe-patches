@@ -293,6 +293,14 @@ public final class EnableAudioVideoSwitchPatch {
      */
     public static boolean onSwitchClicked(Object dispatcher) {
         try {
+            if (app.morphe.extension.shared.archive.ListeningArchive.enabled()
+                    && dispatcher instanceof AudioVideoModeAccess mode) {
+                app.morphe.extension.shared.archive.ListeningArchive.recordEvent("mode_switch_tap",
+                        VideoInformation.getVideoId(),mode.patch_isAudioMode()
+                                ?"{\"from\":\"audio\"}":"{\"from\":\"video\"}");
+            }
+        } catch (RuntimeException | LinkageError ignored) {}
+        try {
             if (!Settings.ENABLE_AUDIO_VIDEO_SWITCH.get()) return false;
             AudioVideoModeAccess mode = (AudioVideoModeAccess) dispatcher;
             lastMode = new WeakReference<>(mode);

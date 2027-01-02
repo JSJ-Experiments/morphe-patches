@@ -325,7 +325,11 @@ public final class AudioSegmentStore {
                 || seg.startRange()<=0 || seg.clusterBytes()<=seg.length() || seg.clusterBytes()>4*1024*1024
                 || (!seg.suffix() && !UmpAudioTap.clusterPrefix(seg.data(),seg.length(),seg.clusterBytes())))
             return WriteOutcome.INVALID;
-        if (track.seenSequences.containsKey(1L)) return WriteOutcome.DUPLICATE;
+        // A pre-fragment client could have stored only the tail under sequence 1.
+        // Keep the new evidence until the server can prove a complete cluster.
+        var opening=track.seenSequences.get(1L);
+        if (opening!=null && opening.payloadLength==seg.clusterBytes()
+                && opening.startRange==seg.startRange()) return WriteOutcome.DUPLICATE;
         byte type=seg.suffix()?TYPE_CLUSTER_SUFFIX:TYPE_CLUSTER_PREFIX;
         for (var prev:track.fragments) {
             if (prev.type!=type || prev.startRange!=seg.startRange() || prev.durationMs!=seg.clusterBytes()
