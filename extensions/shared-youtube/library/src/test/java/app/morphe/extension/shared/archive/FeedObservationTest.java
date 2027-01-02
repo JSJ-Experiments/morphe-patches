@@ -134,5 +134,137 @@ public class FeedObservationTest {
         assertEquals("1234567890_",obs.getJSONArray("items").getString(1));
         assertEquals("/vi/abcdefghijk/hqdefault.jpg",obs.getJSONArray("cards").getJSONObject(0).getString("thumbnail"));
         assertEquals("/vi_webp/1234567890_/sddefault.webp",obs.getJSONArray("cards").getJSONObject(1).getString("thumbnail"));
+
+        // LockupViewModel (8179) title + ShelfHeaderModel (229393850) shelf title extraction
+        var attrStr=new java.io.ByteArrayOutputStream();
+        var ca=com.google.protobuf.CodedOutputStream.newInstance(attrStr);
+        ca.writeString(1,"Lockup Card Title"); ca.flush();
+        var lmvm=new java.io.ByteArrayOutputStream();
+        var cb=com.google.protobuf.CodedOutputStream.newInstance(lmvm);
+        cb.writeByteArray(1,attrStr.toByteArray()); cb.flush();
+        var lmeta=new java.io.ByteArrayOutputStream();
+        var cc=com.google.protobuf.CodedOutputStream.newInstance(lmeta);
+        cc.writeByteArray(8178,lmvm.toByteArray()); cc.flush();
+        var lvm=new java.io.ByteArrayOutputStream();
+        var cd=com.google.protobuf.CodedOutputStream.newInstance(lvm);
+        cd.writeString(2,"https://i.ytimg.com/vi/abcdefghijk/hq720.jpg?sqp=SECRET");
+        cd.writeByteArray(3,lmeta.toByteArray());
+        cd.writeString(4,"abcdefghijk"); cd.flush();
+        var shData=new java.io.ByteArrayOutputStream();
+        var ce=com.google.protobuf.CodedOutputStream.newInstance(shData);
+        ce.writeString(20,"Listen again"); ce.flush();
+        var shModel=new java.io.ByteArrayOutputStream();
+        var cf=com.google.protobuf.CodedOutputStream.newInstance(shModel);
+        cf.writeByteArray(1,shData.toByteArray()); cf.flush();
+        var feed=new java.io.ByteArrayOutputStream();
+        var cg=com.google.protobuf.CodedOutputStream.newInstance(feed);
+        cg.writeByteArray(229393850,shModel.toByteArray());
+        cg.writeByteArray(8179,lvm.toByteArray()); cg.flush();
+
+        var rich=FeedObservation.readProtobuf(feed.toByteArray(),"browse",false,false);
+        assertNotNull(rich);
+        assertFalse(rich.toString().contains("SECRET"));
+        assertEquals("Listen again",rich.getJSONArray("shelves").getString(0));
+        assertEquals("Lockup Card Title",rich.getJSONArray("cards").getJSONObject(0).getString("title"));
+
+        // Classic VideoWithContextModel (232954548) + Litho chip (2222) + CommentModel (203234692) gated on allowComments
+        var vMeta=new java.io.ByteArrayOutputStream();
+        var cw1=com.google.protobuf.CodedOutputStream.newInstance(vMeta);
+        cw1.writeString(1,"Classic Feed Title"); cw1.flush();
+        var vThumb=new java.io.ByteArrayOutputStream();
+        var cw2=com.google.protobuf.CodedOutputStream.newInstance(vThumb);
+        cw2.writeString(1,"https://i.ytimg.com/vi/classic1234/hqdefault.jpg?sqp=NOPE"); cw2.flush();
+        var vData=new java.io.ByteArrayOutputStream();
+        var c3=com.google.protobuf.CodedOutputStream.newInstance(vData);
+        c3.writeByteArray(1,vThumb.toByteArray());
+        c3.writeByteArray(2,vMeta.toByteArray()); c3.flush();
+        var vwcData=new java.io.ByteArrayOutputStream();
+        var c4=com.google.protobuf.CodedOutputStream.newInstance(vwcData);
+        c4.writeByteArray(1,vData.toByteArray()); c4.flush();
+        var vwcModel=new java.io.ByteArrayOutputStream();
+        var c5=com.google.protobuf.CodedOutputStream.newInstance(vwcModel);
+        c5.writeByteArray(18,vwcData.toByteArray()); c5.flush();
+
+        var chipModel=new java.io.ByteArrayOutputStream();
+        var c6=com.google.protobuf.CodedOutputStream.newInstance(chipModel);
+        c6.writeString(1,"Latest"); c6.flush();
+        var chipF7=new java.io.ByteArrayOutputStream();
+        var c7=com.google.protobuf.CodedOutputStream.newInstance(chipF7);
+        c7.writeByteArray(515398970,chipModel.toByteArray()); c7.flush();
+        var chip=new java.io.ByteArrayOutputStream();
+        var c8=com.google.protobuf.CodedOutputStream.newInstance(chip);
+        c8.writeByteArray(7,chipF7.toByteArray()); c8.flush();
+
+        var cBody=new java.io.ByteArrayOutputStream();
+        var c9=com.google.protobuf.CodedOutputStream.newInstance(cBody);
+        c9.writeString(1,"Great live version!"); c9.flush();
+        var cProps=new java.io.ByteArrayOutputStream();
+        var c10=com.google.protobuf.CodedOutputStream.newInstance(cProps);
+        c10.writeString(1,"UgwProtoComment1");
+        c10.writeByteArray(3,cBody.toByteArray()); c10.flush();
+        var cData=new java.io.ByteArrayOutputStream();
+        var c11=com.google.protobuf.CodedOutputStream.newInstance(cData);
+        c11.writeByteArray(2,cProps.toByteArray()); c11.flush();
+        var cModel=new java.io.ByteArrayOutputStream();
+        var c12=com.google.protobuf.CodedOutputStream.newInstance(cModel);
+        c12.writeByteArray(1,cData.toByteArray()); c12.flush();
+
+        var combined=new java.io.ByteArrayOutputStream();
+        var c13=com.google.protobuf.CodedOutputStream.newInstance(combined);
+        c13.writeByteArray(232954548,vwcModel.toByteArray());
+        c13.writeByteArray(2222,chip.toByteArray());
+        c13.writeByteArray(203234692,cModel.toByteArray()); c13.flush();
+
+        var noComments=FeedObservation.readProtobuf(combined.toByteArray(),"next",false,false);
+        assertNotNull(noComments);
+        assertFalse(noComments.has("comments"));
+        assertEquals("Classic Feed Title",noComments.getJSONArray("cards").getJSONObject(0).getString("title"));
+        assertEquals("Latest",noComments.getJSONArray("chips").getString(0));
+
+        var withComments=FeedObservation.readProtobuf(combined.toByteArray(),"next",false,true);
+        assertNotNull(withComments);
+        assertEquals("Great live version!",withComments.getJSONArray("comments").getJSONObject(0).getString("text"));
+        assertEquals("UgwProtoComment1",withComments.getJSONArray("comments").getJSONObject(0).getString("id"));
+
+        // Native Mix / PlaylistPanelRenderer (50631000) extraction
+        var panelProto=app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Panel.newBuilder()
+                .setTitle("Mix - Hatsuboshi Gakuen")
+                .setPlaylistId("RDmix12345678")
+                .setSelectedIndex(0)
+                .setVideoCount(25)
+                .addItems(app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Item.newBuilder()
+                        .setVideo(app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Video.newBuilder()
+                                .setVideoId("mixvid00001")
+                                .setSelected(true)
+                                .setTitle(app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Text.newBuilder()
+                                        .setSimpleText("Metamorphose"))
+                                .setShortBylineText(app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Text.newBuilder()
+                                        .setSimpleText("HATSUBOSHI GAKUEN"))
+                                .setThumbnails(app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Thumbnails.newBuilder()
+                                        .addImages(app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Thumbnail.newBuilder()
+                                                .setUrl("https://i.ytimg.com/vi/mixvid00001/hqdefault.jpg?sqp=SECRET_MIX")))))
+                .addItems(app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Item.newBuilder()
+                        .setVideo(app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Video.newBuilder()
+                                .setVideoId("mixvid00002")
+                                .setTitle(app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Text.newBuilder()
+                                        .setSimpleText("1 2 Fanclub Cover"))
+                                .setShortBylineText(app.morphe.extension.shared.innertube.queue.PlaylistQueueRenderer.Text.newBuilder()
+                                        .setSimpleText("Akashi Myu"))))
+                .build();
+        var mixWrap=new java.io.ByteArrayOutputStream();
+        var cm=com.google.protobuf.CodedOutputStream.newInstance(mixWrap);
+        cm.writeByteArray(50631000,panelProto.toByteArray()); cm.flush();
+        var mixObs=FeedObservation.readProtobuf(mixWrap.toByteArray(),"next",false,false);
+        assertNotNull(mixObs);
+        assertFalse(mixObs.toString().contains("SECRET_MIX"));
+        var pJson=mixObs.getJSONObject("panel");
+        assertEquals("Mix - Hatsuboshi Gakuen",pJson.getString("title"));
+        assertEquals("RDmix12345678",pJson.getString("playlist_id"));
+        assertTrue(pJson.getBoolean("is_mix"));
+        assertEquals("mixvid00001",pJson.getString("selected_video"));
+        assertEquals(2,pJson.getJSONArray("items").length());
+        assertEquals("Metamorphose",mixObs.getJSONArray("cards").getJSONObject(0).getString("title"));
+        assertEquals("HATSUBOSHI GAKUEN",mixObs.getJSONArray("cards").getJSONObject(0).getString("author"));
+        assertEquals("/vi/mixvid00001/hqdefault.jpg",mixObs.getJSONArray("cards").getJSONObject(0).getString("thumbnail"));
     }
 }

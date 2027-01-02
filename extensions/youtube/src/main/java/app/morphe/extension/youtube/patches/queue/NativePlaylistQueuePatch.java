@@ -3685,6 +3685,7 @@ public final class NativePlaylistQueuePatch {
             // The native sequencer, including its inherited Loop mode, is authoritative.
             candidate = candidate.withRepeatMode(playback.patch_getRepeatMode());
             queue = candidate;
+            recordArchiveQueue(candidate);
             pendingReload = null;
             if (changedItems) {
                 pendingUndo = null;
@@ -3718,6 +3719,47 @@ public final class NativePlaylistQueuePatch {
         } finally {
             publishing = false;
         }
+    }
+
+    private static volatile String lastArchiveQueuePayload = "";
+    private static volatile app.morphe.extension.shared.archive.ListeningArchive.Guard lastArchiveQueueGuard;
+
+    private static void recordArchiveQueue(@Nullable PlaylistQueue snapshot) {
+        try {
+            if (snapshot == null || !app.morphe.extension.shared.archive.ListeningArchive.enabled()) return;
+            var guard = app.morphe.extension.shared.archive.ListeningArchive.guard();
+            if (!guard.valid()) return;
+            var entries = snapshot.entries();
+            if (entries.isEmpty()) return;
+            int idx = Math.max(0, Math.min(snapshot.selectedIndex(), entries.size() - 1));
+            int start = Math.max(0, idx - 16);
+            int end = Math.min(entries.size(), start + 80);
+            var ids = new org.json.JSONArray();
+            for (int i = start; i < end; i++) {
+                String vid = entries.get(i).videoId();
+                ids.put(vid != null && vid.length() == 11 ? vid : "");
+            }
+            String currentId = entries.get(idx).videoId();
+            if (currentId == null || currentId.length() != 11) return;
+            var json = new org.json.JSONObject()
+                    .put("source", "yt_local_queue")
+                    .put("current_index", idx)
+                    .put("repeat_mode", snapshot.repeatMode())
+                    .put("main", ids)
+                    .put("main_start", start)
+                    .put("main_size", entries.size())
+                    .put("total_count", snapshot.totalCount());
+            var src = snapshot.source();
+            if (src != null && src.playlistId() != null && src.playlistId().matches("[A-Za-z0-9_-]{2,128}")) {
+                json.put("playlist_id", src.playlistId());
+                if (src.playlistId().startsWith("RD")) json.put("is_mix", true);
+            }
+            String payload = json.toString();
+            if (guard.equals(lastArchiveQueueGuard) && payload.equals(lastArchiveQueuePayload)) return;
+            lastArchiveQueueGuard = guard;
+            lastArchiveQueuePayload = payload;
+            app.morphe.extension.shared.archive.ListeningArchive.recordEvent(guard, "queue_snapshot", currentId, payload);
+        } catch (Exception | LinkageError ignored) {}
     }
 
     private static void releasePanel() {

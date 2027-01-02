@@ -68,6 +68,23 @@ public final class PlayerObservation {
         if (d.hasOwnerChannelName()) out.put("author",ArchiveText.clean(d.getOwnerChannelName(),256));
         if (d.hasLengthSeconds() && d.getLengthSeconds()>0) out.put("duration_ms",1000L*d.getLengthSeconds());
         if (d.hasMusicVideoType()) out.put("music_video_type",d.getMusicVideoType());
+        if (response.hasPlayabilityStatus()) {
+            var ps=response.getPlayabilityStatus();
+            if (ps.hasStatus()) {
+                switch (ps.getStatus()) {
+                    case OK -> out.put("availability","available");
+                    case LIVE_STREAM_OFFLINE -> out.put("availability","live_offline");
+                    case UNPLAYABLE, ERROR -> {
+                        String reason=ps.hasReason()?ps.getReason():"";
+                        if (reason.contains("private")) out.put("availability","private");
+                        else if (reason.contains("removed") || reason.contains("deleted")) out.put("availability","deleted");
+                        else if (reason.contains("country")) out.put("availability","region_restricted");
+                        else out.put("availability","unplayable");
+                    }
+                    default -> {}
+                }
+            }
+        }
         JSONArray offered=new JSONArray();
         for (var f:response.getStreamingData().getAdaptiveFormatsList()) {
             if (!f.hasItag()) continue;
@@ -76,8 +93,15 @@ public final class PlayerObservation {
             if (f.hasHeight()) fmt.put("height",f.getHeight());
             if (f.hasFps()) fmt.put("fps",f.getFps());
             if (f.hasBitrate()) fmt.put("bitrate_bps",f.getBitrate());
+            if (f.hasAverageBitrate()) fmt.put("avg_bitrate_bps",f.getAverageBitrate());
+            if (f.hasQualityLabel()) fmt.put("qualityLabel",ArchiveText.clean(f.getQualityLabel(),32));
             if (f.hasAudioSampleRate()) fmt.put("sample_rate_hz",f.getAudioSampleRate());
             if (f.hasAudioChannels()) fmt.put("channels",f.getAudioChannels());
+            if (f.hasAudioTrack()) {
+                var at=f.getAudioTrack();
+                if (at.hasId()) fmt.put("audio_track_id",ArchiveText.clean(at.getId(),32));
+                if (at.hasIsAutoDubbed() && at.getIsAutoDubbed()) fmt.put("auto_dubbed",true);
+            }
             offered.put(fmt);
             if (offered.length()>=40) break;
         }

@@ -240,7 +240,7 @@ public final class ArchiveResponse extends UrlRequest.Callback {
                     Object root=data.startsWith("[")?new org.json.JSONArray(data):new JSONObject(data);
                     summary=FeedObservation.read(root,kind,allowSearch,allowComments);
                 } else {
-                    summary=FeedObservation.readProtobuf(raw,kind,allowSearch);
+                    summary=FeedObservation.readProtobuf(raw,kind,allowSearch,allowComments);
                 }
                 if (!scope.valid() || summary==null) return;
                 String body=summary.toString();
@@ -251,7 +251,26 @@ public final class ArchiveResponse extends UrlRequest.Callback {
                     if (!scope.valid() || !scope.account().equals(ListeningArchive.historyAccount())) return;
                     if (sensitiveSearch && !SharedYouTubeSettings.ARCHIVE_SEARCHES.get()) return;
                     if (sensitiveComments && !SharedYouTubeSettings.ARCHIVE_COMMENTS.get()) return;
-                    db.recordEvent(System.currentTimeMillis(),"recommendations_fetched","",body,scope.account());
+                    long now=System.currentTimeMillis();
+                    db.recordEvent(now,"recommendations_fetched","",body,scope.account());
+                    var panel=summary.optJSONObject("panel");
+                    if (panel!=null && panel.optJSONArray("items")!=null && panel.optJSONArray("items").length()>0) {
+                        try {
+                            String cur=panel.optString("selected_video","");
+                            if (cur.isEmpty()) cur=panel.getJSONArray("items").optString(0,"");
+                            JSONObject q=new JSONObject()
+                                    .put("source",panel.optBoolean("is_mix")?"yt_mix":"yt_playlist")
+                                    .put("current_index",panel.optInt("current_index",0))
+                                    .put("main",panel.getJSONArray("items"))
+                                    .put("main_start",0)
+                                    .put("main_size",panel.optInt("main_size",panel.getJSONArray("items").length()));
+                            if (panel.has("playlist_id")) q.put("playlist_id",panel.getString("playlist_id"));
+                            if (panel.has("title")) q.put("title",panel.getString("title"));
+                            if (panel.has("total_count")) q.put("total_count",panel.getInt("total_count"));
+                            if (panel.optBoolean("is_mix")) q.put("is_mix",true);
+                            db.recordEvent(now,"queue_snapshot",cur,q.toString(),scope.account());
+                        } catch (Exception ignored) {}
+                    }
                 });
             }
         }
