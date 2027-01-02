@@ -345,6 +345,8 @@ final class ArchiveOffloadClient {
                 if (!audioStore.exportParts(track, (parts, duration, file) -> {
                     JSONArray rows = new JSONArray();
                     for (var part : parts) {
+                        // An older receiver cannot acknowledge the complete manifest.
+                        if (part.type()>=4 && !missingResp.optBoolean("cluster_fragments")) return false;
                         rows.put(new JSONArray().put(part.type()).put(part.seq()).put(part.offset())
                                 .put(part.start()).put(part.duration()).put(part.size()).put(part.hash()));
                     }

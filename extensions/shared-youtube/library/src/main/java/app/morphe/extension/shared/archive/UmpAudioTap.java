@@ -87,8 +87,17 @@ final class UmpAudioTap {
             long startMs,
             long durationMs,
             byte[] data,
-            int length
-    ) {}
+            int length,
+            int clusterBytes,
+            boolean suffix
+    ) {
+        CapturedSegment(String videoId, int itag, String container, String xtags, boolean isInitSeg,
+                        long sequenceNumber, long startRange, long startMs, long durationMs,
+                        byte[] data, int length) {
+            this(videoId, itag, container, xtags, isInitSeg, sequenceNumber, startRange, startMs,
+                    durationMs, data, length, 0, false);
+        }
+    }
 
     private static final class ActiveSegment {
         final String videoId;
@@ -712,6 +721,32 @@ final class UmpAudioTap {
                 | (data[size-2]&255L)<<16 | (data[size-1]&255L)<<24);
     }
 
+    // A finite EBML Cluster gives an independent length for the opening fragment.
+    // Do not scan arbitrary payload bytes for a marker or guess missing middle bytes.
+    static boolean clusterPrefix(byte[] data, int count, long expected) {
+        if (count < 5 || data[0]!=31 || data[1]!=67 || data[2]!=(byte)182 || data[3]!=117) return false;
+        int width = Integer.numberOfLeadingZeros(data[4] & 255) - 23;
+        if (width > 8 || count < 4+width) return false;
+        long size = data[4] & (255 >>> width);
+        for (int i=1; i<width; i++) size = (size<<8) | (data[4+i] & 255);
+        return size != (1L << (7*width))-1 && size+4+width == expected;
+    }
+
+    private void preserveFragment(ActiveSegment seg, boolean mediaEnd) {
+        if (seg.isInitSeg || seg.sequenceNumber!=1 || seg.startRange<=0 || seg.startRange>Integer.MAX_VALUE
+                || seg.length<5 || seg.expectedContentLength<=seg.length
+                || !AudioItags.CONTAINER_WEBM.equals(seg.container)) return;
+        boolean prefix = clusterPrefix(seg.buffer, seg.length, seg.expectedContentLength);
+        // A suffix is anchored only by an explicit MEDIA_END. A cancelled transfer
+        // could be an arbitrary middle slice. Neither kind is a playable segment.
+        if (!prefix && (!mediaEnd || (seg.buffer[0]==31 && seg.buffer[1]==67
+                && seg.buffer[2]==(byte)182 && seg.buffer[3]==117))) return;
+        sink.onAudioSegment(new CapturedSegment(seg.videoId,seg.itag,seg.container,seg.xtags,
+                false,seg.sequenceNumber,seg.startRange,-1,0,seg.buffer,seg.length,
+                (int)seg.expectedContentLength,!prefix));
+        seg.buffer=null;
+    }
+
     private void releaseSlot(ActiveSegment seg, boolean onlyIfComplete) {
         activeSlotCount = Math.max(0, activeSlotCount - 1);
         if (seg.buffer != null) {
@@ -729,6 +764,7 @@ final class UmpAudioTap {
             if (!seg.isInitSeg || !gzipSizeMatches(seg.buffer,seg.length,seg.expectedContentLength)) {
                 if (metrics != null && seg.expectedContentLength > 0)
                     metrics.truncatedMedia(seg.isInitSeg,seg.expectedContentLength,seg.length,seg.startRange,seg.buffer);
+                preserveFragment(seg,!onlyIfComplete);
                 return;
             }
         }

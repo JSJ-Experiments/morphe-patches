@@ -47,6 +47,9 @@ public final class AudioSegmentStore {
     private static final byte TYPE_INIT_SEG = 1;
     private static final byte TYPE_MEDIA_SEG = 2;
     private static final byte TYPE_BYTE_RANGE = 3;
+    // Fragment header: seq, original cluster offset, -1, declared cluster bytes.
+    // Never interpret the fourth coordinate as a duration for these record types.
+    private static final byte TYPE_CLUSTER_PREFIX = 4, TYPE_CLUSTER_SUFFIX = 5;
     private static final byte FLAG_SUPERSEDES = 1;
 
     private static final String FILE_SUFFIX = ".aseg";
@@ -131,6 +134,7 @@ public final class AudioSegmentStore {
         }
 
         final Map<Long, SegmentRecordRef> seenSequences = new HashMap<>();
+        final List<SegmentRecordRef> fragments = new ArrayList<>();
         final Set<Long> seenStartRanges = new HashSet<>();
         final Set<Long> seenStartMs = new HashSet<>();
         // Merged half-open intervals [start, end) for plain HTTP byte-range deduplication.
@@ -269,6 +273,7 @@ public final class AudioSegmentStore {
 
         setDuration(track, duration);
 
+        if (seg.clusterBytes() != 0) return writeFragment(track,seg,maxQuotaBytes);
         SegmentRecordRef previous = null;
         if (seg.isInitSeg()) {
             if (DrmDetector.isEncryptedInitSegment(seg.data(), 0, seg.length(), container)) {
@@ -311,6 +316,41 @@ public final class AudioSegmentStore {
         }
 
         enforceQuotaLocked(maxQuotaBytes, key);
+        return WriteOutcome.WRITTEN;
+    }
+
+    private WriteOutcome writeFragment(TrackState track, UmpAudioTap.CapturedSegment seg, long quota)
+            throws IOException {
+        if (!AudioItags.CONTAINER_WEBM.equals(track.container) || seg.sequenceNumber()!=1 || seg.isInitSeg()
+                || seg.startRange()<=0 || seg.clusterBytes()<=seg.length() || seg.clusterBytes()>4*1024*1024
+                || (!seg.suffix() && !UmpAudioTap.clusterPrefix(seg.data(),seg.length(),seg.clusterBytes())))
+            return WriteOutcome.INVALID;
+        if (track.seenSequences.containsKey(1L)) return WriteOutcome.DUPLICATE;
+        byte type=seg.suffix()?TYPE_CLUSTER_SUFFIX:TYPE_CLUSTER_PREFIX;
+        for (var prev:track.fragments) {
+            if (prev.type!=type || prev.startRange!=seg.startRange() || prev.durationMs!=seg.clusterBytes()
+                    || prev.payloadLength!=seg.length()) continue;
+            try (var file=new RandomAccessFile(track.file,"r")) {
+                file.seek(prev.payloadOffset);
+                byte[] buf=new byte[Math.min(STREAM_COPY_BUFFER,seg.length())];
+                int pos=0;
+                while (pos<seg.length()) {
+                    int n=Math.min(buf.length,seg.length()-pos);
+                    file.readFully(buf,0,n);
+                    int i=0;
+                    while (i<n && buf[i]==seg.data()[pos+i]) i++;
+                    if (i<n) break;
+                    pos+=n;
+                }
+                if (pos==seg.length()) return WriteOutcome.DUPLICATE;
+            }
+        }
+        if (track.fragments.size()>=32 || track.fileBytes+FILE_HEADER_BYTES+RECORD_HEADER_BYTES
+                +seg.length()>effectiveMaxTrackBytes(quota)) return WriteOutcome.OVER_TRACK_LIMIT;
+        appendRecord(track,type,1,seg.startRange(),-1,seg.clusterBytes(),seg.data(),0,seg.length(),false);
+        track.fragments.add(new SegmentRecordRef(type,1,seg.startRange(),-1,seg.clusterBytes(),
+                track.fileBytes-seg.length(),seg.length()));
+        enforceQuotaLocked(quota,track.key);
         return WriteOutcome.WRITTEN;
     }
 
@@ -897,6 +937,8 @@ public final class AudioSegmentStore {
                 if (r.startMs >= 0 && r.durationMs > 0) addInterval(track.mediaTimes, r.startMs, r.startMs + r.durationMs);
                 recordSeenMediaKeys(track, r);
                 track.segmentCount++;
+            } else if (r.type == TYPE_CLUSTER_PREFIX || r.type == TYPE_CLUSTER_SUFFIX) {
+                track.fragments.add(r);
             } else if (r.type == TYPE_BYTE_RANGE) {
                 if (r.durationMs > 0) track.expectedTotalBytes = r.durationMs;
                 addInterval(track.byteRanges, r.startRange, r.startRange + r.payloadLength);

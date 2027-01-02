@@ -15,6 +15,47 @@ import java.util.List;
 import static org.junit.Assert.*;
 
 public class UmpAudioTapTest {
+    @Test public void splitOpeningClusterNeverOccupiesTheCompleteSequence() throws Exception {
+        var captured=new ArrayList<UmpAudioTap.CapturedSegment>();
+        var tap=new UmpAudioTap((a,b,c,d,e,f,g)->true,captured::add,65536,null);
+        byte[] full=Arrays.copyOf(new byte[]{31,67,-74,117,(byte)0x9b},32);
+        for (int mode=0;mode<4;mode++) {
+            var out=new ByteArrayOutputStream();
+            byte[] data=mode==0?Arrays.copyOf(full,14):mode==3?full:Arrays.copyOfRange(full,14,32);
+            writePart(out,20,buildMediaHeader(1,"abcdefghijk",251,null,false,1,300,-1,0,32,0,0));
+            writePart(out,21,buildMediaPayload(1,data));
+            if (mode==2) writePart(out,22,buildMediaEnd(1));
+            tap.feed(ByteBuffer.wrap(out.toByteArray()));
+            tap.reset();
+        }
+        assertEquals(3,captured.size()); // No MEDIA_END on the middle slice.
+        assertEquals(32,captured.get(0).clusterBytes());
+        assertFalse(captured.get(0).suffix());
+        assertTrue(captured.get(1).suffix());
+        assertEquals(0,captured.get(2).clusterBytes());
+        assertFalse(UmpAudioTap.clusterPrefix(full,14,31));
+        var dir=java.nio.file.Files.createTempDirectory("split-cluster").toFile();
+        var store=new AudioSegmentStore(dir);
+        for (int i=0;i<2;i++)
+            assertEquals(AudioSegmentStore.WriteOutcome.WRITTEN,store.writeSegment(captured.get(i),1000000));
+        var cold=new AudioSegmentStore(dir);
+        var track=cold.listTracks(true).get(0);
+        assertFalse(track.complete());
+        assertEquals(0,track.segmentCount());
+        assertTrue(cold.exportParts(track,(parts,duration,file)->{
+            assertEquals(2,parts.size());
+            assertEquals(4,parts.get(0).type());
+            assertEquals(5,parts.get(1).type());
+            assertEquals(32,parts.get(1).duration());
+            return true;
+        }));
+        assertEquals(AudioSegmentStore.WriteOutcome.DUPLICATE,cold.writeSegment(captured.get(1),1000000));
+        assertEquals(AudioSegmentStore.WriteOutcome.WRITTEN,cold.writeSegment(captured.get(2),1000000));
+        assertFalse(cold.acknowledge(track,true));
+        assertEquals(1,cold.listTracks(true).get(0).segmentCount());
+        cold.clear();
+        dir.delete();
+    }
     @Test public void cronetCallbackUsesOriginalPositionAndActualByteCount() throws Exception {
         var captured = new ArrayList<UmpAudioTap.CapturedSegment>();
         var tap = new UmpAudioTap((a,b,c,d,e,f,g) -> true, captured::add, 65536, null);
