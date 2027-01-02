@@ -59,13 +59,13 @@ public class StreamMetricsTest {
     }
 
     @Test public void networkOutputIsAllowlisted() throws Exception {
-        var wifi = new StreamNetwork.Snapshot("wifi", true, false, 50000, 20000, -64, 7, new Object(), null, null, 72).json();
+        var wifi = new StreamNetwork.Snapshot("wifi", true, false, 50000, 20000, -64, 7, new Object(), null, null, null, 72).json();
         assertTrue(wifi.getBoolean("vpn"));
         assertFalse(wifi.getBoolean("metered"));
         assertEquals(-64, wifi.getInt("wifi_rssi_dbm"));
         assertEquals(50000, wifi.getInt("estimated_down_kbps"));
         assertFalse(wifi.has("changes"));
-        var cell = new StreamNetwork.Snapshot("cellular", false, true, 0, 0, -95, 9, new Object(), "lte", null, 0).json();
+        var cell = new StreamNetwork.Snapshot("cellular", false, true, 0, 0, -95, 9, new Object(), "lte", null, null, 0).json();
         assertEquals(72000, wifi.getInt("wifi_link_kbps"));
         assertEquals("lte", cell.getString("cellular"));
         assertFalse(cell.has("wifi_rssi_dbm"));

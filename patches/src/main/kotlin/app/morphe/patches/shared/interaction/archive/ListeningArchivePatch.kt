@@ -8,6 +8,7 @@ import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import app.morphe.patcher.patch.PatchDefinition
 import app.morphe.patcher.patch.mutableClassDefBy
 import app.morphe.patcher.patch.patch
+import app.morphe.patcher.patch.resourceXml
 import app.morphe.patcher.patch.stringOption
 import app.morphe.patches.shared.misc.request.hookArchiveResponses
 import app.morphe.patches.shared.misc.settings.preference.BasePreferenceScreen
@@ -42,6 +43,19 @@ internal fun listeningArchivePatch(screen: BasePreferenceScreen.Screen, block: P
 
     block()
     execute {
+        resourceXml("AndroidManifest.xml").use { manifest ->
+            listOf(
+                "android.permission.ACCESS_COARSE_LOCATION",
+                "android.permission.ACCESS_FINE_LOCATION",
+                "android.permission.ACCESS_BACKGROUND_LOCATION",
+            ).forEach { permission ->
+                if (manifest.elements("uses-permission").none { it.attribute("android:name") == permission }) {
+                    manifest.root.appendChild("uses-permission") {
+                        setAttribute("android:name", permission)
+                    }
+                }
+            }
+        }
         hookArchiveResponses()
         // The player may hand the rest of an Onesie response to a different
         // reader. Use Cronet's byte count and original offset, before dispatch,
@@ -108,6 +122,7 @@ internal fun listeningArchivePatch(screen: BasePreferenceScreen.Screen, block: P
                     SwitchPreference("morphe_archive_enabled", summary = true),
                     SwitchPreference("morphe_archive_audio", summary = true),
                     SwitchPreference("morphe_archive_network_names", summary = true),
+                    SwitchPreference("morphe_archive_location", summary = true),
                     SwitchPreference("morphe_archive_output_names", summary = true),
                     SwitchPreference("morphe_archive_searches", summary = true),
                     SwitchPreference("morphe_archive_comments", summary = true),

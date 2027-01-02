@@ -64,6 +64,7 @@ public class SharedYouTubeSettings extends BaseSettings {
     public static final StringSetting ARCHIVE_PROXY_URL = new StringSetting("morphe_archive_proxy_url", "http://127.0.0.1:9090", false, ImportExport.EXCLUDE);
     public static final StringSetting ARCHIVE_PROXY_SECRET = new StringSetting("morphe_archive_proxy_secret", "", false, ImportExport.EXCLUDE);
     public static final BooleanSetting ARCHIVE_NETWORK_NAMES = new BooleanSetting("morphe_archive_network_names", TRUE, false, ImportExport.EXCLUDE);
+    public static final BooleanSetting ARCHIVE_LOCATION = new BooleanSetting("morphe_archive_location", TRUE, false, ImportExport.EXCLUDE);
     public static final StringSetting ARCHIVE_SERVER_URL = new StringSetting("morphe_archive_server_url", "", false, ImportExport.EXCLUDE);
     public static final StringSetting ARCHIVE_SERVER_TOKEN = new StringSetting("morphe_archive_server_token", "", false, ImportExport.EXCLUDE);
     public static final StringSetting ARCHIVE_DEVICE_NAME = new StringSetting("morphe_archive_device_name", "", false, ImportExport.EXCLUDE);

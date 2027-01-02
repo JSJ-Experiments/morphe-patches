@@ -198,9 +198,9 @@ final class SyncPolicy {
     }
 
     @Nullable
-    static String readCurrentWifiSsid(Context context, NetworkCapabilities caps) {
+    static String readCurrentWifiSsid(Context context, @Nullable NetworkCapabilities caps) {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            if (caps != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
                     && caps.getTransportInfo() instanceof WifiInfo info) {
                 String ssid = info.getSSID();
                 if (ssid != null && !ssid.isEmpty() && !"<unknown ssid>".equalsIgnoreCase(ssid)) {
@@ -212,6 +212,25 @@ final class SyncPolicy {
                 @SuppressWarnings("deprecation")
                 WifiInfo info = wm.getConnectionInfo();
                 if (info != null) return info.getSSID();
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return null;
+    }
+
+    @Nullable
+    static String readCurrentWifiBssid(Context context, @Nullable NetworkCapabilities caps) {
+        try {
+            if (caps != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    && caps.getTransportInfo() instanceof WifiInfo info) {
+                String bssid = PassiveLocation.cleanBssid(info.getBSSID());
+                if (bssid != null) return bssid;
+            }
+            WifiManager wm = context.getApplicationContext().getSystemService(WifiManager.class);
+            if (wm != null) {
+                @SuppressWarnings("deprecation")
+                WifiInfo info = wm.getConnectionInfo();
+                if (info != null) return PassiveLocation.cleanBssid(info.getBSSID());
             }
         } catch (RuntimeException ignored) {
         }

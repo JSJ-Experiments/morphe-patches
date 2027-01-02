@@ -134,6 +134,7 @@ final class PlaybackContext {
         }
         NotificationManager notifications = ctx.getSystemService(NotificationManager.class);
         if (notifications != null) data.put("interruption_filter",notifications.getCurrentInterruptionFilter());
+        PassiveLocation.attach(ctx,data);
         AudioManager audio = ctx.getSystemService(AudioManager.class);
         if (audio == null) return data;
         int v = audio.getStreamVolume(AudioManager.STREAM_MUSIC), max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);

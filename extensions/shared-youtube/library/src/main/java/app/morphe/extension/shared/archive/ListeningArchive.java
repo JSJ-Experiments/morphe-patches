@@ -181,6 +181,7 @@ public final class ListeningArchive {
         try {
             active = true;
             if (!lifecycleRegistered.get()) ensureLifecycleRegistered(activity);
+            PassiveLocation.maybeRequestPermissions(activity);
         } catch (RuntimeException | LinkageError ignored) {}
     }
 
@@ -291,6 +292,7 @@ public final class ListeningArchive {
                 public void onActivityResumed(@NonNull Activity a) {
                     lastActivity = new WeakReference<>(a);
                     if (startedActivities.compareAndSet(0,1)) PlaybackContext.foreground(true);
+                    PassiveLocation.maybeRequestPermissions(a);
                 }
 
                 @Override

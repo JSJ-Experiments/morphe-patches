@@ -40,7 +40,7 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
     private int changes;
 
     record Snapshot(String transport, boolean vpn, boolean metered, int down, int up, int signal, int changes, Object registration,
-                    String cellular, String ssid, int linkMbps) {
+                    String cellular, String ssid, String bssid, int linkMbps) {
         JSONObject json() throws JSONException {
             JSONObject out = new JSONObject().put("transport", transport).put("vpn", vpn).put("metered", metered);
             if (down > 0) out.put("estimated_down_kbps", down);
@@ -48,6 +48,7 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
             if ("wifi".equals(transport) && signal < 0 && signal >= -127) out.put("wifi_rssi_dbm", signal);
             if (linkMbps > 0) out.put("wifi_link_kbps", linkMbps * 1000L);
             if (ssid != null && SharedYouTubeSettings.ARCHIVE_NETWORK_NAMES.get()) out.put("ssid", ssid);
+            if (bssid != null && SharedYouTubeSettings.ARCHIVE_LOCATION.get()) out.put("bssid", bssid);
             if (cellular != null) out.put("cellular", cellular);
             return out;
         }
@@ -102,7 +103,7 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
         String transport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? "wifi"
                 : caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? "cellular"
                 : caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ? "ethernet" : "other";
-        String cellular = null, ssid = null;
+        String cellular = null, ssid = null, bssid = null;
         int link = 0;
         if ("wifi".equals(transport)) {
             if (Build.VERSION.SDK_INT >= 29 && caps.getTransportInfo() instanceof WifiInfo info) {
@@ -114,6 +115,9 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
                     name = SyncPolicy.stripQuotes(name);
                     if (!name.isEmpty() && !"<unknown ssid>".equalsIgnoreCase(name)) ssid = name;
                 }
+            }
+            if (SharedYouTubeSettings.ARCHIVE_LOCATION.get()) {
+                bssid = SyncPolicy.readCurrentWifiBssid(Utils.getContext(), caps);
             }
         } else if ("cellular".equals(transport)) {
             try {
@@ -128,7 +132,7 @@ final class StreamNetwork extends ConnectivityManager.NetworkCallback {
         current = new Snapshot(transport, caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
                 !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
                 caps.getLinkDownstreamBandwidthKbps(), caps.getLinkUpstreamBandwidthKbps(),
-                Build.VERSION.SDK_INT >= 29 ? caps.getSignalStrength() : Integer.MIN_VALUE, changes, registration, cellular, ssid, link);
+                Build.VERSION.SDK_INT >= 29 ? caps.getSignalStrength() : Integer.MIN_VALUE, changes, registration, cellular, ssid, bssid, link);
     }
 
     @Override public synchronized void onLost(Network network) {

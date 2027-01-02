@@ -668,6 +668,8 @@ The ID of the video you watch is sent to the Return YouTube Dislike API, and you
     <string name="morphe_archive_offload_enabled_summary">Automatically offload local audio, history and metadata when rules below are met</string>
     <string name="morphe_archive_network_names_title">Archive Wi-Fi names</string>
     <string name="morphe_archive_network_names_summary">Include available Wi-Fi names in listening history and server sync</string>
+    <string name="morphe_archive_location_title">Archive passive location and Wi-Fi MAC</string>
+    <string name="morphe_archive_location_summary">Record OS-cached location and Wi-Fi BSSID in foreground or background without waking GPS or running Wi-Fi scans</string>
     <string name="morphe_archive_output_names_title">Archive audio device names</string>
     <string name="morphe_archive_output_names_summary">Include available output names, such as Bluetooth headphones, in history and server sync</string>
     <string name="morphe_archive_searches_title">Archive searches</string>
